@@ -1,0 +1,35 @@
+project:
+  sample_start: "2006-01-01"
+  sample_end: "2025-12-31"
+  timezone: "America/New_York"
+
+paths:
+  data: "data"
+  logs: "logs"
+  artifacts: "artifacts"
+  manifests: "manifests"
+  figures_public: "docs/figures"
+
+runtime:
+  wrds_max_connections: 2
+  sec_min_delay_seconds: 0.20
+  api_timeout_seconds: 30
+  random_seed: 1378
+
+universe:
+  share_codes: [10, 11]
+  exchange_codes: [1, 2, 3]
+
+macro_series:
+  inflation:
+    fred: ["CPIAUCSL", "CPILFESL", "PCEPI"]
+    bls: ["CUUR0000SA0"]
+  rates:
+    fred: ["FEDFUNDS", "DGS2", "DGS10", "T10Y2Y"]
+  labor:
+    fred: ["UNRATE", "PAYEMS", "CES0500000003"]
+    bls: ["LNS14000000"]
+  energy:
+    fred: ["DCOILWTICO", "GASREGW"]
+  financing:
+    fred: ["BAA10Y", "NFCI"]

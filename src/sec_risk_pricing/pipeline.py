@@ -1,0 +1,814 @@
+from __future__ import annotations
+
+import os
+import subprocess
+import time
+from pathlib import Path
+from typing import Any
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import yaml
+
+from . import __version__
+from .audit import scan_tracked_files
+from .config import load_settings, secret_status
+from .figures import topic_bar
+from .log import setup_logging
+from .macro_data import api_smoke, fetch_fred_series
+from .manifest import read_json, write_manifest
+from .paths import ensure_project_dirs, run_dir
+from .sec_edgar import (
+    all_submission_rows,
+    extract_item_1a,
+    fetch_archive_document,
+    fetch_submissions,
+    html_to_text,
+    latest_item_1a,
+    recent_filings_table,
+    sec_smoke,
+)
+from .topics import score_topics
+from .wrds_access import connect_wrds, discover_schema, raw_sql_to_parquet, smoke_wrds
+
+
+def bootstrap() -> None:
+    root = load_settings().root
+    ensure_project_dirs(root)
+    for path in [root / "tests", root / "scripts", root / "docs" / "figures"]:
+        path.mkdir(parents=True, exist_ok=True)
+
+
+def _schema_paths(root: Path) -> tuple[Path, Path]:
+    return root / "configs" / "schema_map.yml", root / "manifests" / "schema_inventory.json"
+
+
+def _load_schema(root: Path) -> dict[str, Any]:
+    path = root / "configs" / "schema_map.yml"
+    if not path.exists():
+        return {}
+    return yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+
+
+def _split_table(name: str | None) -> tuple[str, str] | tuple[None, None]:
+    if not name or "." not in name:
+        return None, None
+    lib, table = name.split(".", 1)
+    return lib, table
+
+
+def _available_columns(schema: dict[str, Any], label: str) -> list[str]:
+    return [str(col).lower() for col in schema.get("column_samples", {}).get(label, [])]
+
+
+def _select_columns(available: list[str], desired: list[str]) -> list[str]:
+    return [col for col in desired if col.lower() in available]
+
+
+def _parquet_tree(path: Path) -> list[Path]:
+    if not path.exists():
+        return []
+    return sorted(path.rglob("*.parquet"))
+
+
+def _read_parquet_tree(path: Path, columns: list[str] | None = None) -> pd.DataFrame:
+    files = _parquet_tree(path)
+    if not files:
+        return pd.DataFrame()
+    frames = [pd.read_parquet(file, columns=columns) for file in files]
+    return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def smoke(run_id: str) -> dict[str, Any]:
+    settings = load_settings()
+    dirs = ensure_project_dirs(settings.root)
+    rdir = run_dir(run_id, settings.root)
+    logger = setup_logging(rdir / "smoke.log")
+    logger.info("smoke_start version=%s run_id=%s", __version__, run_id)
+    logger.info("secret_status=%s", secret_status())
+
+    results: dict[str, Any] = {"run_id": run_id}
+
+    results["wrds"] = smoke_wrds(rdir / "wrds_smoke.json")
+    schema_path, schema_manifest = _schema_paths(settings.root)
+    results["schema"] = discover_schema(schema_path, schema_manifest)
+    results["macro"] = api_smoke(rdir / "macro_api_smoke.json")
+    results["sec"] = sec_smoke(rdir / "sec_smoke.json")
+
+    item_1a = latest_item_1a()
+    topic_scores = score_topics(item_1a, settings.taxonomy)
+    topic_path = rdir / "topic_smoke.parquet"
+    topic_scores.to_parquet(topic_path, index=False)
+    figure_path = dirs["figures"] / f"{run_id}_topic_smoke.png"
+    topic_bar(topic_scores, figure_path)
+    write_manifest(
+        rdir / "topic_smoke.json",
+        "success",
+        item_1a_chars=len(item_1a),
+        topic_rows=int(len(topic_scores)),
+        output=str(topic_path),
+        figure=str(figure_path),
+    )
+    results["topic_smoke"] = {"rows": int(len(topic_scores)), "figure": str(figure_path)}
+
+    # Tiny WRDS data check: one narrow CRSP-like query if schema discovery found a table.
+    try:
+        schema = _load_schema(settings.root)
+        table_name = schema.get("selected", {}).get("crsp_monthly")
+        columns = _available_columns(schema, "crsp_monthly")
+        if table_name and columns:
+            lib, table = _split_table(table_name)
+            date_col = "date" if "date" in columns else columns[0]
+            selected_cols = _select_columns(
+                columns, ["permno", "permco", date_col, "ret", "retx", "dlret", "prc", "shrout"]
+            )
+            query = (
+                f"select {', '.join(selected_cols)} from {lib}.{table} "
+                f"where {date_col} between '2020-01-01' and '2020-01-31' limit 1000"
+            )
+            db = connect_wrds()
+            try:
+                rows = raw_sql_to_parquet(
+                    db,
+                    query,
+                    rdir / "crsp_monthly_tiny.parquet",
+                    rdir / "crsp_monthly_tiny.json",
+                )
+            finally:
+                db.close()
+            results["crsp_tiny_rows"] = rows
+    except Exception as exc:
+        logger.warning("crsp_tiny_failed type=%s", type(exc).__name__)
+        results["crsp_tiny_error"] = type(exc).__name__
+
+    write_manifest(rdir / "smoke_manifest.json", "success", **results)
+    logger.info("smoke_complete run_id=%s", run_id)
+    return results
+
+
+def _yearly_wrds_pull(
+    *,
+    root: Path,
+    schema: dict[str, Any],
+    label: str,
+    date_col: str,
+    desired_cols: list[str],
+    start_year: int,
+    end_year: int,
+) -> dict[str, int]:
+    selected = schema.get("selected", {}).get(label)
+    lib, table = _split_table(selected)
+    if not lib or not table:
+        return {}
+    available = _available_columns(schema, label)
+    cols = _select_columns(available, desired_cols)
+    if date_col not in cols and date_col in available:
+        cols.append(date_col)
+    if not cols:
+        return {}
+
+    db = connect_wrds()
+    rows_by_year: dict[str, int] = {}
+    try:
+        for year in range(start_year, end_year + 1):
+            out = root / "data" / "wrds" / label / f"year={year}" / "part.parquet"
+            manifest = root / "manifests" / "wrds" / label / f"{year}.json"
+            existing = read_json(manifest)
+            if existing.get("status") == "success" and out.exists():
+                rows_by_year[str(year)] = int(existing.get("rows", 0))
+                continue
+            query = (
+                f"select {', '.join(cols)} from {lib}.{table} "
+                f"where {date_col} between '{year}-01-01' and '{year}-12-31'"
+            )
+            rows_by_year[str(year)] = raw_sql_to_parquet(db, query, out, manifest)
+    finally:
+        db.close()
+    return rows_by_year
+
+
+def _single_wrds_table_pull(
+    *,
+    root: Path,
+    schema: dict[str, Any],
+    label: str,
+    desired_cols: list[str],
+) -> int:
+    selected = schema.get("selected", {}).get(label)
+    lib, table = _split_table(selected)
+    if not lib or not table:
+        return 0
+    available = _available_columns(schema, label)
+    cols = _select_columns(available, desired_cols)
+    if not cols:
+        return 0
+    out = root / "data" / "wrds" / label / "part.parquet"
+    manifest = root / "manifests" / "wrds" / f"{label}.json"
+    existing = read_json(manifest)
+    if existing.get("status") == "success" and out.exists():
+        return int(existing.get("rows", 0))
+    query = f"select {', '.join(cols)} from {lib}.{table}"
+    db = connect_wrds()
+    try:
+        return raw_sql_to_parquet(db, query, out, manifest)
+    finally:
+        db.close()
+
+
+def _comp_company_universe(root: Path, schema: dict[str, Any]) -> pd.DataFrame:
+    selected = schema.get("selected", {}).get("comp_company")
+    lib, table = _split_table(selected)
+    if not lib or not table:
+        return pd.DataFrame({"cik": ["0000320193", "0000789019"]})
+    available = _available_columns(schema, "comp_company")
+    cols = _select_columns(available, ["gvkey", "cik", "conm", "sic", "naics"])
+    if "cik" not in cols:
+        return pd.DataFrame({"cik": ["0000320193", "0000789019"]})
+    query = f"select {', '.join(cols)} from {lib}.{table} where cik is not null"
+    db = connect_wrds()
+    try:
+        frame = db.raw_sql(query)
+    finally:
+        db.close()
+    frame["cik"] = frame["cik"].astype(str).str.extract(r"(\d+)")[0].str.zfill(10)
+    frame = frame.dropna(subset=["cik"]).drop_duplicates("cik")
+    out = root / "data" / "wrds" / "comp_company_cik.parquet"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_parquet(out, index=False)
+    write_manifest(
+        root / "manifests" / "wrds" / "comp_company_cik.json",
+        "success",
+        rows=int(len(frame)),
+        output=str(out),
+        source=selected,
+    )
+    return frame
+
+
+def _linked_cik_universe(root: Path) -> list[str]:
+    crsp = _read_parquet_tree(root / "data" / "wrds" / "crsp_monthly", columns=["permno"])
+    ccm = _read_parquet_tree(root / "data" / "wrds" / "ccm_link")
+    company_path = root / "data" / "wrds" / "comp_company_cik.parquet"
+    if crsp.empty or ccm.empty or not company_path.exists():
+        return []
+    company = pd.read_parquet(company_path)
+    crsp.columns = [col.lower() for col in crsp.columns]
+    ccm.columns = [col.lower() for col in ccm.columns]
+    company.columns = [col.lower() for col in company.columns]
+    if "permno" not in crsp.columns or "lpermno" not in ccm.columns:
+        return []
+    if not {"gvkey", "cik"}.issubset(company.columns):
+        return []
+    permnos = set(pd.to_numeric(crsp["permno"], errors="coerce").dropna().astype(int).unique())
+    ccm["lpermno"] = pd.to_numeric(ccm["lpermno"], errors="coerce")
+    ccm = ccm[ccm["lpermno"].isin(permnos)]
+    if "linktype" in ccm.columns:
+        ccm = ccm[ccm["linktype"].isin(["LU", "LC", "LS"])]
+    if "linkprim" in ccm.columns:
+        ccm = ccm[ccm["linkprim"].isin(["P", "C"])]
+    gvkeys = set(ccm["gvkey"].dropna().astype(str).unique())
+    company = company[company["gvkey"].astype(str).isin(gvkeys)].copy()
+    company["cik"] = company["cik"].astype(str).str.extract(r"(\d+)")[0].str.zfill(10)
+    return sorted(company["cik"].dropna().drop_duplicates().tolist())
+
+
+def _sec_rows_for_cik(cik: str, delay_seconds: float, include_historical: bool) -> list[dict[str, Any]]:
+    if include_historical:
+        return all_submission_rows(cik, delay_seconds=delay_seconds)
+    submissions = fetch_submissions(cik)
+    rows = recent_filings_table(submissions)
+    for row in rows:
+        row["cik"] = str(cik).zfill(10)
+    return rows
+
+
+def _sec_metadata_pull(
+    root: Path,
+    ciks: list[str],
+    start: str,
+    end: str,
+    delay_seconds: float,
+    include_historical: bool = False,
+) -> int:
+    rows: list[dict[str, Any]] = []
+    manifest_path = root / "manifests" / "sec" / "submissions_metadata.json"
+    out_path = root / "data" / "sec" / "submissions_metadata.parquet"
+    existing = read_json(manifest_path)
+    if existing.get("status") == "success" and out_path.exists():
+        return int(existing.get("rows", 0))
+    for idx, cik in enumerate(ciks, 1):
+        try:
+            cik_rows = _sec_rows_for_cik(cik, delay_seconds, include_historical)
+            rows.extend(
+                row
+                for row in cik_rows
+                if row.get("form") in {"10-K", "10-K/A", "10-Q", "10-Q/A"}
+                and start <= str(row.get("filing_date", "")) <= end
+            )
+        except Exception:
+            pass
+        if idx % 100 == 0:
+            temp = pd.DataFrame(rows)
+            out_path.parent.mkdir(parents=True, exist_ok=True)
+            temp.to_parquet(out_path.with_suffix(".partial.parquet"), index=False)
+            write_manifest(
+                manifest_path.with_suffix(".progress.json"),
+                "running",
+                ciks_processed=idx,
+                rows=int(len(temp)),
+                output=str(out_path.with_suffix(".partial.parquet")),
+            )
+        time.sleep(delay_seconds)
+    frame = pd.DataFrame(rows)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    frame.to_parquet(out_path, index=False)
+    write_manifest(
+        manifest_path,
+        "success",
+        rows=int(len(frame)),
+        ciks=int(len(ciks)),
+        include_historical=include_historical,
+        output=str(out_path),
+    )
+    return int(len(frame))
+
+
+def _sec_item1a_pull(root: Path, delay_seconds: float) -> dict[str, int]:
+    meta_path = root / "data" / "sec" / "submissions_metadata.parquet"
+    if not meta_path.exists():
+        return {}
+    metadata = pd.read_parquet(meta_path)
+    if metadata.empty:
+        return {}
+    metadata["filing_date"] = pd.to_datetime(metadata["filing_date"], errors="coerce")
+    metadata = metadata.dropna(subset=["filing_date", "cik", "accession", "primary_document"])
+    metadata = metadata[metadata["form"].isin(["10-K", "10-K/A", "10-Q", "10-Q/A"])]
+    metadata["year"] = metadata["filing_date"].dt.year
+    rows_by_year: dict[str, int] = {}
+    for year, group in metadata.groupby("year"):
+        out = root / "data" / "sec" / "item1a" / f"year={int(year)}" / "part.parquet"
+        manifest = root / "manifests" / "sec" / "item1a" / f"{int(year)}.json"
+        existing = read_json(manifest)
+        if existing.get("status") == "success" and out.exists():
+            rows_by_year[str(int(year))] = int(existing.get("rows", 0))
+            continue
+        rows: list[dict[str, Any]] = []
+        failures = 0
+        for idx, row in enumerate(group.sort_values("filing_date").itertuples(index=False), 1):
+            try:
+                html = fetch_archive_document(row.cik, row.accession, row.primary_document)
+                text = extract_item_1a(html_to_text(html))
+                rows.append(
+                    {
+                        "cik": str(row.cik).zfill(10),
+                        "accession": row.accession,
+                        "form": row.form,
+                        "filing_date": row.filing_date.date().isoformat(),
+                        "acceptance_datetime": row.acceptance_datetime,
+                        "primary_document": row.primary_document,
+                        "item_1a_text": text,
+                        "item_1a_chars": len(text),
+                    }
+                )
+                failures = 0
+            except Exception:
+                failures += 1
+                if failures >= 25:
+                    write_manifest(
+                        manifest,
+                        "failed",
+                        rows=int(len(rows)),
+                        reason="25_consecutive_sec_fetch_failures",
+                    )
+                    raise
+            if idx % 100 == 0:
+                temp = pd.DataFrame(rows)
+                out.parent.mkdir(parents=True, exist_ok=True)
+                temp.to_parquet(out.with_suffix(".partial.parquet"), index=False)
+                write_manifest(
+                    manifest.with_suffix(".progress.json"),
+                    "running",
+                    year=int(year),
+                    filings_processed=idx,
+                    rows=int(len(temp)),
+                    output=str(out.with_suffix(".partial.parquet")),
+                )
+            time.sleep(delay_seconds)
+        frame = pd.DataFrame(rows)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        frame.to_parquet(out, index=False)
+        write_manifest(manifest, "success", year=int(year), rows=int(len(frame)), output=str(out))
+        rows_by_year[str(int(year))] = int(len(frame))
+    return rows_by_year
+
+
+def _topic_exposure_build(root: Path, taxonomy: dict[str, Any]) -> dict[str, int]:
+    in_root = root / "data" / "sec" / "item1a"
+    rows_by_year: dict[str, int] = {}
+    for file in _parquet_tree(in_root):
+        year_part = next((part for part in file.parts if part.startswith("year=")), None)
+        if not year_part:
+            continue
+        year = year_part.split("=", 1)[1]
+        out = root / "data" / "features" / "topic_scores" / f"year={year}" / "part.parquet"
+        manifest = root / "manifests" / "features" / "topic_scores" / f"{year}.json"
+        existing = read_json(manifest)
+        if existing.get("status") == "success" and out.exists():
+            rows_by_year[year] = int(existing.get("rows", 0))
+            continue
+        filings = pd.read_parquet(file)
+        rows: list[pd.DataFrame] = []
+        for filing in filings.itertuples(index=False):
+            scores = score_topics(getattr(filing, "item_1a_text", "") or "", taxonomy)
+            if scores.empty:
+                continue
+            scores["cik"] = str(filing.cik).zfill(10)
+            scores["accession"] = filing.accession
+            scores["form"] = filing.form
+            scores["filing_date"] = filing.filing_date
+            scores["acceptance_datetime"] = filing.acceptance_datetime
+            scores["item_1a_chars"] = filing.item_1a_chars
+            rows.append(scores)
+        frame = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        frame.to_parquet(out, index=False)
+        write_manifest(manifest, "success", year=int(year), rows=int(len(frame)), output=str(out))
+        rows_by_year[year] = int(len(frame))
+    return rows_by_year
+
+
+def _build_monthly_panel(root: Path) -> int:
+    crsp = _read_parquet_tree(root / "data" / "wrds" / "crsp_monthly")
+    topics = _read_parquet_tree(root / "data" / "features" / "topic_scores")
+    company_path = root / "data" / "wrds" / "comp_company_cik.parquet"
+    ccm = _read_parquet_tree(root / "data" / "wrds" / "ccm_link")
+    if crsp.empty or topics.empty or not company_path.exists() or ccm.empty:
+        return 0
+    company = pd.read_parquet(company_path)
+    crsp.columns = [col.lower() for col in crsp.columns]
+    topics.columns = [col.lower() for col in topics.columns]
+    company.columns = [col.lower() for col in company.columns]
+    ccm.columns = [col.lower() for col in ccm.columns]
+    if not {"permno", "date", "ret"}.issubset(crsp.columns):
+        return 0
+    if not {"cik", "gvkey"}.issubset(company.columns):
+        return 0
+    if not {"gvkey", "lpermno"}.issubset(ccm.columns):
+        return 0
+
+    topics["filing_date"] = pd.to_datetime(topics["filing_date"], errors="coerce")
+    exposures = (
+        topics.pivot_table(
+            index=["cik", "accession", "form", "filing_date"],
+            columns="topic",
+            values="exposure",
+            aggfunc="mean",
+        )
+        .reset_index()
+        .dropna(subset=["filing_date"])
+    )
+    exposures["cik"] = exposures["cik"].astype(str).str.zfill(10)
+    company["cik"] = company["cik"].astype(str).str.extract(r"(\d+)")[0].str.zfill(10)
+    company = company.dropna(subset=["cik", "gvkey"]).drop_duplicates(["cik", "gvkey"])
+    filings = exposures.merge(company[["cik", "gvkey"]], on="cik", how="left").dropna(subset=["gvkey"])
+
+    ccm = ccm.rename(columns={"lpermno": "permno"})
+    if "linkdt" in ccm.columns:
+        ccm["linkdt"] = pd.to_datetime(ccm["linkdt"], errors="coerce")
+    else:
+        ccm["linkdt"] = pd.Timestamp("1900-01-01")
+    if "linkenddt" in ccm.columns:
+        ccm["linkenddt"] = pd.to_datetime(ccm["linkenddt"], errors="coerce").fillna(pd.Timestamp("2100-01-01"))
+    else:
+        ccm["linkenddt"] = pd.Timestamp("2100-01-01")
+    if "linktype" in ccm.columns:
+        ccm = ccm[ccm["linktype"].isin(["LU", "LC", "LS"])]
+    if "linkprim" in ccm.columns:
+        ccm = ccm[ccm["linkprim"].isin(["P", "C"])]
+    links = filings.merge(ccm, on="gvkey", how="inner")
+    links = links[(links["filing_date"] >= links["linkdt"]) & (links["filing_date"] <= links["linkenddt"])]
+    topic_cols = [
+        col for col in exposures.columns if col not in {"cik", "accession", "form", "filing_date"}
+    ]
+    links = links[["permno", "filing_date", "accession", "form", *topic_cols]].dropna(subset=["permno"])
+    links["permno"] = pd.to_numeric(links["permno"], errors="coerce")
+    links = links.dropna(subset=["permno"]).sort_values(["permno", "filing_date"])
+    links["permno"] = links["permno"].astype(int)
+
+    crsp["date"] = pd.to_datetime(crsp["date"], errors="coerce")
+    crsp["permno"] = pd.to_numeric(crsp["permno"], errors="coerce")
+    crsp = crsp.dropna(subset=["permno", "date"]).sort_values(["permno", "date"])
+    crsp["permno"] = crsp["permno"].astype(int)
+    for col in ["ret", "retx", "dlret", "prc", "shrout"]:
+        if col in crsp.columns:
+            crsp[col] = pd.to_numeric(crsp[col], errors="coerce")
+    if "dlret" in crsp.columns:
+        crsp["ret_adj"] = (1 + crsp["ret"].fillna(0)) * (1 + crsp["dlret"].fillna(0)) - 1
+    else:
+        crsp["ret_adj"] = crsp["ret"]
+    if {"prc", "shrout"}.issubset(crsp.columns):
+        crsp["market_equity"] = crsp["prc"].abs() * crsp["shrout"]
+
+    panel = pd.merge_asof(
+        crsp.sort_values(["permno", "date"]),
+        links.sort_values(["permno", "filing_date"]),
+        by="permno",
+        left_on="date",
+        right_on="filing_date",
+        direction="backward",
+    )
+    panel = panel.sort_values(["permno", "date"])
+    panel["ret_fwd_1m"] = panel.groupby("permno")["ret_adj"].shift(-1)
+    out = root / "data" / "panel" / "monthly_panel.parquet"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    panel.to_parquet(out, index=False)
+    write_manifest(
+        root / "manifests" / "panel" / "monthly_panel.json",
+        "success",
+        rows=int(len(panel)),
+        permnos=int(panel["permno"].nunique()),
+        topic_columns=topic_cols,
+        output=str(out),
+    )
+    return int(len(panel))
+
+
+def _econometrics_and_figures(root: Path) -> dict[str, Any]:
+    panel_path = root / "data" / "panel" / "monthly_panel.parquet"
+    if not panel_path.exists():
+        return {}
+    panel = pd.read_parquet(panel_path)
+    if panel.empty:
+        return {}
+    topic_cols = [
+        col
+        for col in panel.columns
+        if col
+        in {
+            "inflation",
+            "rates",
+            "labor",
+            "supply_chain",
+            "energy",
+            "regulation",
+            "cybersecurity",
+            "financing",
+            "fx",
+            "climate",
+            "demand",
+            "competition",
+            "technology",
+            "litigation",
+            "tax",
+            "trade",
+        }
+    ]
+    if not topic_cols or "ret_fwd_1m" not in panel.columns:
+        return {}
+    panel["date"] = pd.to_datetime(panel["date"], errors="coerce")
+    if "market_equity" in panel.columns:
+        panel["log_me"] = np.log(panel["market_equity"].where(panel["market_equity"] > 0))
+    else:
+        panel["log_me"] = np.nan
+    xcols = topic_cols[:8] + (["log_me"] if "log_me" in panel.columns else [])
+    reg_rows: list[dict[str, Any]] = []
+    for date, group in panel.dropna(subset=["ret_fwd_1m"]).groupby("date"):
+        g = group[["ret_fwd_1m", *xcols]].replace([np.inf, -np.inf], np.nan).dropna()
+        if len(g) < max(50, len(xcols) + 5):
+            continue
+        x = np.column_stack([np.ones(len(g)), g[xcols].to_numpy(float)])
+        y = g["ret_fwd_1m"].to_numpy(float)
+        try:
+            beta = np.linalg.lstsq(x, y, rcond=None)[0]
+        except np.linalg.LinAlgError:
+            continue
+        reg_rows.append({"date": date, "const": beta[0], **dict(zip(xcols, beta[1:]))})
+    regs = pd.DataFrame(reg_rows)
+    out_dir = root / "artifacts" / "tables"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if not regs.empty:
+        regs.to_parquet(out_dir / "fama_macbeth_monthly_coefficients.parquet", index=False)
+        summary = regs.drop(columns=["date"]).agg(["mean", "std", "count"]).T.reset_index()
+        summary["t_stat_naive"] = summary["mean"] / (summary["std"] / np.sqrt(summary["count"]))
+        summary.to_csv(out_dir / "fama_macbeth_summary.csv", index=False)
+    else:
+        summary = pd.DataFrame()
+
+    fig_dir = root / "artifacts" / "figures"
+    public_fig_dir = root / "docs" / "figures"
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    public_fig_dir.mkdir(parents=True, exist_ok=True)
+    agg = panel.groupby(panel["date"].dt.to_period("M"))[topic_cols].mean().reset_index()
+    agg["date"] = agg["date"].dt.to_timestamp()
+    fig, ax = plt.subplots(figsize=(11, 6))
+    for col in topic_cols[:8]:
+        ax.plot(agg["date"], agg[col], label=col)
+    ax.set_title("Aggregate Item 1A Topic Exposures")
+    ax.set_ylabel("Mean active exposure")
+    ax.legend(ncol=2, fontsize=8)
+    ax.grid(alpha=0.25)
+    fig.tight_layout()
+    for dest in [fig_dir / "aggregate_topic_exposures.png", public_fig_dir / "aggregate_topic_exposures.png"]:
+        fig.savefig(dest, dpi=180)
+    plt.close(fig)
+
+    ls_rows = []
+    lead = topic_cols[0]
+    for date, group in panel.dropna(subset=[lead, "ret_fwd_1m"]).groupby("date"):
+        if group[lead].nunique() < 5 or len(group) < 50:
+            continue
+        try:
+            q = pd.qcut(group[lead], 5, labels=False, duplicates="drop")
+        except ValueError:
+            continue
+        tmp = group.assign(bucket=q)
+        high = tmp.loc[tmp["bucket"] == tmp["bucket"].max(), "ret_fwd_1m"].mean()
+        low = tmp.loc[tmp["bucket"] == tmp["bucket"].min(), "ret_fwd_1m"].mean()
+        ls_rows.append({"date": date, "long_short": high - low})
+    ls = pd.DataFrame(ls_rows).sort_values("date")
+    if not ls.empty:
+        ls["cum"] = (1 + ls["long_short"].fillna(0)).cumprod() - 1
+        ls.to_csv(out_dir / f"{lead}_long_short_returns.csv", index=False)
+        fig, ax = plt.subplots(figsize=(10, 5))
+        ax.plot(ls["date"], ls["cum"], color="#8f3f2f")
+        ax.set_title(f"{lead.title()} Exposure Long-Short Smoke Portfolio")
+        ax.set_ylabel("Cumulative return")
+        ax.grid(alpha=0.25)
+        fig.tight_layout()
+        for dest in [fig_dir / f"{lead}_long_short.png", public_fig_dir / f"{lead}_long_short.png"]:
+            fig.savefig(dest, dpi=180)
+        plt.close(fig)
+
+    metrics: dict[str, Any] = {"regression_months": int(len(regs)), "topic_columns": topic_cols}
+    try:
+        from sklearn.linear_model import ElasticNetCV
+        from sklearn.metrics import r2_score
+        from sklearn.model_selection import TimeSeriesSplit
+
+        model_frame = (
+            panel[["date", "ret_fwd_1m", *xcols]]
+            .replace([np.inf, -np.inf], np.nan)
+            .dropna()
+            .sort_values("date")
+        )
+        if len(model_frame) > 500:
+            if len(model_frame) > 500_000:
+                model_frame = model_frame.sample(500_000, random_state=1378).sort_values("date")
+            split = int(len(model_frame) * 0.8)
+            train = model_frame.iloc[:split]
+            test = model_frame.iloc[split:]
+            model = ElasticNetCV(
+                l1_ratio=[0.1, 0.5, 0.9],
+                alphas=20,
+                cv=TimeSeriesSplit(n_splits=3),
+                max_iter=5000,
+                n_jobs=1,
+            )
+            model.fit(train[xcols], train["ret_fwd_1m"])
+            pred = model.predict(test[xcols])
+            metrics["elastic_net_oos_r2"] = float(r2_score(test["ret_fwd_1m"], pred))
+            metrics["elastic_net_rows"] = int(len(model_frame))
+    except Exception as exc:
+        metrics["elastic_net_error"] = type(exc).__name__
+
+    write_manifest(root / "manifests" / "results" / "econometrics_figures.json", "success", **metrics)
+    return metrics
+
+
+def full(run_id: str) -> dict[str, Any]:
+    settings = load_settings()
+    dirs = ensure_project_dirs(settings.root)
+    rdir = run_dir(run_id, settings.root)
+    logger = setup_logging(rdir / "full.log")
+    logger.info("full_start version=%s run_id=%s", __version__, run_id)
+
+    schema_path, schema_manifest = _schema_paths(settings.root)
+    if not schema_path.exists():
+        discover_schema(schema_path, schema_manifest)
+    schema = _load_schema(settings.root)
+
+    start_year = int(settings.sample_start[:4])
+    end_year = int(settings.sample_end[:4])
+    summary: dict[str, Any] = {"run_id": run_id, "start_year": start_year, "end_year": end_year}
+
+    logger.info("pull_crsp_monthly")
+    summary["crsp_monthly_rows_by_year"] = _yearly_wrds_pull(
+        root=settings.root,
+        schema=schema,
+        label="crsp_monthly",
+        date_col="date",
+        desired_cols=[
+            "permno",
+            "permco",
+            "date",
+            "ret",
+            "retx",
+            "dlret",
+            "prc",
+            "shrout",
+            "vol",
+            "cfacpr",
+            "cfacshr",
+        ],
+        start_year=start_year,
+        end_year=end_year,
+    )
+
+    logger.info("pull_compustat_funda")
+    summary["comp_funda_rows_by_year"] = _yearly_wrds_pull(
+        root=settings.root,
+        schema=schema,
+        label="comp_funda",
+        date_col="datadate",
+        desired_cols=[
+            "gvkey",
+            "datadate",
+            "fyear",
+            "fyr",
+            "at",
+            "sale",
+            "ceq",
+            "seq",
+            "txditc",
+            "pstkrv",
+            "pstkl",
+            "pstk",
+            "ib",
+            "oancf",
+            "capx",
+            "lt",
+            "dltt",
+            "dlc",
+            "csho",
+            "prcc_f",
+            "sic",
+            "cik",
+        ],
+        start_year=start_year,
+        end_year=end_year,
+    )
+
+    logger.info("pull_comp_company_universe")
+    universe = _comp_company_universe(settings.root, schema)
+    logger.info("pull_ccm_link")
+    summary["ccm_link_rows"] = _single_wrds_table_pull(
+        root=settings.root,
+        schema=schema,
+        label="ccm_link",
+        desired_cols=["gvkey", "lpermno", "lpermco", "linkdt", "linkenddt", "linktype", "linkprim"],
+    )
+    ciks = _linked_cik_universe(settings.root)
+    if not ciks:
+        ciks = universe["cik"].dropna().astype(str).str.zfill(10).drop_duplicates().tolist()
+    delay = float(settings.data["runtime"]["sec_min_delay_seconds"])
+    logger.info("pull_sec_metadata ciks=%s", len(ciks))
+    summary["sec_metadata_rows"] = _sec_metadata_pull(
+        settings.root, ciks, settings.sample_start, settings.sample_end, delay, include_historical=False
+    )
+
+    logger.info("pull_sec_item1a")
+    summary["sec_item1a_rows_by_year"] = _sec_item1a_pull(settings.root, delay)
+
+    logger.info("build_topic_exposures")
+    summary["topic_score_rows_by_year"] = _topic_exposure_build(settings.root, settings.taxonomy)
+
+    macro_series = sorted(
+        {
+            sid
+            for topic in settings.data.get("macro_series", {}).values()
+            for sid in topic.get("fred", [])
+        }
+    )
+    logger.info("pull_fred_series n=%s", len(macro_series))
+    summary["fred_rows"] = fetch_fred_series(
+        macro_series,
+        settings.sample_start,
+        settings.sample_end,
+        settings.root / "data" / "macro" / "fred_observations.parquet",
+        settings.root / "manifests" / "macro" / "fred_observations.json",
+    )
+
+    logger.info("build_monthly_panel")
+    summary["monthly_panel_rows"] = _build_monthly_panel(settings.root)
+
+    logger.info("econometrics_and_figures")
+    summary["results"] = _econometrics_and_figures(settings.root)
+
+    write_manifest(rdir / "full_manifest.json", "success", **summary)
+    logger.info("full_complete run_id=%s", run_id)
+    return summary
+
+
+def audit_public() -> list[tuple[str, int, str]]:
+    root = load_settings().root
+    findings = scan_tracked_files(root)
+    manifest = root / "manifests" / "public_audit.json"
+    write_manifest(manifest, "success" if not findings else "failed", findings=findings)
+    return findings
+
+
+def git_init_if_needed(root: Path) -> None:
+    if (root / ".git").exists():
+        return
+    subprocess.run(["git", "init"], cwd=root, check=True)

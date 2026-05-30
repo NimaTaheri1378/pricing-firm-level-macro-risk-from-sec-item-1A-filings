@@ -1,0 +1,9 @@
+site_name: SEC Item 1A Macro Risk Pricing
+theme:
+  name: material
+nav:
+  - Home: index.md
+  - Data: data.md
+  - Methodology: methodology.md
+  - Results: results.md
+  - Robustness: robustness.md

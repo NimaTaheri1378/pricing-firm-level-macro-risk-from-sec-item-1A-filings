@@ -1,0 +1,33 @@
+topics:
+  inflation:
+    seeds: ["inflation", "input cost", "pricing pressure", "commodity cost", "raw material"]
+  rates:
+    seeds: ["interest rate", "borrowing cost", "refinancing", "credit facility", "debt service"]
+  labor:
+    seeds: ["labor", "employee", "wage", "union", "workforce", "talent"]
+  supply_chain:
+    seeds: ["supply chain", "supplier", "logistics", "inventory", "transportation"]
+  energy:
+    seeds: ["energy", "fuel", "oil", "gas", "electricity", "power"]
+  regulation:
+    seeds: ["regulation", "regulatory", "compliance", "law", "legal requirement"]
+  cybersecurity:
+    seeds: ["cybersecurity", "data breach", "information security", "privacy", "ransomware"]
+  financing:
+    seeds: ["liquidity", "capital markets", "financing", "covenant", "credit rating"]
+  fx:
+    seeds: ["foreign currency", "exchange rate", "currency fluctuation", "foreign exchange"]
+  climate:
+    seeds: ["climate", "weather", "emission", "carbon", "environmental"]
+  demand:
+    seeds: ["demand", "consumer spending", "customer demand", "sales volume"]
+  competition:
+    seeds: ["competition", "competitive", "market share", "pricing competition"]
+  technology:
+    seeds: ["technology", "innovation", "software", "platform", "automation"]
+  litigation:
+    seeds: ["litigation", "lawsuit", "claim", "liability", "settlement"]
+  tax:
+    seeds: ["tax", "tax rate", "deferred tax", "tax law"]
+  trade:
+    seeds: ["tariff", "trade", "import", "export", "sanction"]

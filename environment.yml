@@ -1,0 +1,23 @@
+name: sec-risk-pricing
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - pip
+  - pandas
+  - numpy
+  - scipy
+  - scikit-learn
+  - statsmodels
+  - pyarrow
+  - pyyaml
+  - requests
+  - beautifulsoup4
+  - lxml
+  - matplotlib
+  - plotly
+  - pip:
+      - wrds
+      - lightgbm
+      - optuna
+      - sentence-transformers

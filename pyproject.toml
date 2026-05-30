@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "sec-risk-pricing"
+version = "0.1.0"
+description = "Point-in-time SEC Item 1A macro risk exposure and asset-pricing pipeline."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+  "beautifulsoup4>=4.12",
+  "lxml>=5.0",
+  "matplotlib>=3.8",
+  "numpy>=1.26",
+  "pandas>=2.1",
+  "plotly>=5.20",
+  "pyarrow>=14.0",
+  "pyyaml>=6.0",
+  "requests>=2.31",
+  "scikit-learn>=1.4",
+  "scipy>=1.11",
+  "statsmodels>=0.14",
+  "wrds>=3.2",
+]
+
+[project.optional-dependencies]
+ml = [
+  "lightgbm>=4.3",
+  "optuna>=3.6",
+  "sentence-transformers>=2.6",
+  "torch",
+]
+dev = [
+  "pytest>=8.0",
+  "ruff>=0.4",
+]
+
+[project.scripts]
+sec-risk = "sec_risk_pricing.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

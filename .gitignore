@@ -1,0 +1,31 @@
+# Local secrets
+.env
+.env.*
+!.env.example
+.codex/
+
+# Python/local runtime noise
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.ipynb_checkpoints/
+
+# Local environments and caches
+.conda/
+.venv/
+.cache/
+hf_cache/
+models/
+
+# Research outputs that may contain restricted data or credentials in logs
+logs/
+artifacts/
+data/
+outputs/
+manifests/
+
+# OS/editor noise
+.DS_Store
+Thumbs.db

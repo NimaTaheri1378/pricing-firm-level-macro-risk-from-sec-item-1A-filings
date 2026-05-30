@@ -1,0 +1,17 @@
+# SEC Item 1A Macro Risk Pricing
+
+This documentation site is generated from public-safe artifacts only. Raw WRDS/vendor
+extracts, API logs, and private manifests remain outside git.
+
+## Pipeline
+
+1. Discover WRDS schemas and freeze a schema map.
+2. Pull CRSP, Compustat, CCM, macro, and SEC filing metadata with manifests.
+3. Parse Item 1A text and construct firm-topic exposure histories.
+4. Build point-in-time monthly and event panels.
+5. Estimate econometric benchmarks, ML challengers, and publication figures.
+
+## Reproducibility
+
+Every slow stage writes a manifest with row counts, source tables, outputs, and status.
+Reruns should reuse successful shards and rebuild only missing or failed stages.
