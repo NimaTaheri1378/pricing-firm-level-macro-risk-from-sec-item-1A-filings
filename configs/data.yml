@@ -13,6 +13,7 @@ paths:
 runtime:
   wrds_max_connections: 2
   sec_min_delay_seconds: 0.20
+  sec_doc_workers: 4
   api_timeout_seconds: 30
   random_seed: 1378
 

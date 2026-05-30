@@ -2,7 +2,9 @@ from __future__ import annotations
 
 import os
 import subprocess
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -382,7 +384,7 @@ def _sec_metadata_pull(
     return int(len(frame))
 
 
-def _sec_item1a_pull(root: Path, delay_seconds: float) -> dict[str, int]:
+def _sec_item1a_pull(root: Path, delay_seconds: float, workers: int = 4) -> dict[str, int]:
     meta_path = root / "data" / "sec" / "submissions_metadata.parquet"
     if not meta_path.exists():
         return {}
@@ -394,6 +396,32 @@ def _sec_item1a_pull(root: Path, delay_seconds: float) -> dict[str, int]:
     metadata = metadata[metadata["form"].isin(["10-K", "10-K/A", "10-Q", "10-Q/A"])]
     metadata["year"] = metadata["filing_date"].dt.year
     rows_by_year: dict[str, int] = {}
+    rate_lock = threading.Lock()
+    next_request_at = {"value": time.monotonic()}
+
+    def wait_for_slot() -> None:
+        with rate_lock:
+            now = time.monotonic()
+            wait = max(0.0, next_request_at["value"] - now)
+            next_request_at["value"] = max(now, next_request_at["value"]) + delay_seconds
+        if wait:
+            time.sleep(wait)
+
+    def fetch_one(record: dict[str, Any]) -> dict[str, Any] | None:
+        wait_for_slot()
+        html = fetch_archive_document(record["cik"], record["accession"], record["primary_document"])
+        text = extract_item_1a(html_to_text(html))
+        return {
+            "cik": str(record["cik"]).zfill(10),
+            "accession": record["accession"],
+            "form": record["form"],
+            "filing_date": record["filing_date"].date().isoformat(),
+            "acceptance_datetime": record["acceptance_datetime"],
+            "primary_document": record["primary_document"],
+            "item_1a_text": text,
+            "item_1a_chars": len(text),
+        }
+
     for year, group in metadata.groupby("year"):
         out = root / "data" / "sec" / "item1a" / f"year={int(year)}" / "part.parquet"
         manifest = root / "manifests" / "sec" / "item1a" / f"{int(year)}.json"
@@ -402,72 +430,100 @@ def _sec_item1a_pull(root: Path, delay_seconds: float) -> dict[str, int]:
             rows_by_year[str(int(year))] = int(existing.get("rows", 0))
             continue
         rows: list[dict[str, Any]] = []
-        failures = 0
-        for idx, row in enumerate(group.sort_values("filing_date").itertuples(index=False), 1):
+        partial = out.with_suffix(".partial.parquet")
+        if partial.exists():
             try:
-                html = fetch_archive_document(row.cik, row.accession, row.primary_document)
-                text = extract_item_1a(html_to_text(html))
-                rows.append(
-                    {
-                        "cik": str(row.cik).zfill(10),
-                        "accession": row.accession,
-                        "form": row.form,
-                        "filing_date": row.filing_date.date().isoformat(),
-                        "acceptance_datetime": row.acceptance_datetime,
-                        "primary_document": row.primary_document,
-                        "item_1a_text": text,
-                        "item_1a_chars": len(text),
-                    }
-                )
-                failures = 0
-            except requests.HTTPError as exc:
-                code = exc.response.status_code if exc.response is not None else None
-                if code in {403, 429}:
-                    write_manifest(
-                        manifest,
-                        "failed",
-                        rows=int(len(rows)),
-                        reason="sec_block_or_rate_limit",
-                        status_code=code,
-                    )
-                    raise
-                failures += 1
-                if failures >= 25:
-                    write_manifest(
-                        manifest,
-                        "failed",
-                        rows=int(len(rows)),
-                        reason="25_consecutive_sec_fetch_failures",
-                        status_code=code,
-                    )
-                    raise
+                rows.extend(pd.read_parquet(partial).to_dict("records"))
             except Exception:
-                failures += 1
-                if failures >= 25:
+                rows = []
+        completed = {str(row.get("accession")) for row in rows if row.get("accession")}
+        records = [
+            {
+                "cik": str(row.cik).zfill(10),
+                "accession": row.accession,
+                "form": row.form,
+                "filing_date": row.filing_date,
+                "acceptance_datetime": row.acceptance_datetime,
+                "primary_document": row.primary_document,
+            }
+            for row in group.sort_values("filing_date").itertuples(index=False)
+            if row.accession not in completed and row.primary_document
+        ]
+        failures = 0
+        processed = 0
+        with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+            futures = {pool.submit(fetch_one, record): record for record in records}
+            for future in as_completed(futures):
+                record = futures[future]
+                processed += 1
+                try:
+                    result = future.result()
+                    if result is not None:
+                        rows.append(result)
+                    failures = 0
+                except requests.HTTPError as exc:
+                    code = exc.response.status_code if exc.response is not None else None
+                    if code in {403, 429}:
+                        write_manifest(
+                            manifest,
+                            "failed",
+                            rows=int(len(rows)),
+                            reason="sec_block_or_rate_limit",
+                            status_code=code,
+                        )
+                        raise
+                    failures += 1
+                    if failures >= 25:
+                        write_manifest(
+                            manifest,
+                            "failed",
+                            rows=int(len(rows)),
+                            reason="25_consecutive_sec_fetch_failures",
+                            status_code=code,
+                            last_accession=record["accession"],
+                        )
+                        raise
+                except Exception:
+                    failures += 1
+                    if failures >= 25:
+                        write_manifest(
+                            manifest,
+                            "failed",
+                            rows=int(len(rows)),
+                            reason="25_consecutive_sec_fetch_failures",
+                            last_accession=record["accession"],
+                        )
+                        raise
+                if processed % 100 == 0:
+                    temp = pd.DataFrame(rows)
+                    out.parent.mkdir(parents=True, exist_ok=True)
+                    temp.to_parquet(partial, index=False)
                     write_manifest(
-                        manifest,
-                        "failed",
-                        rows=int(len(rows)),
-                        reason="25_consecutive_sec_fetch_failures",
+                        manifest.with_suffix(".progress.json"),
+                        "running",
+                        year=int(year),
+                        filings_processed=int(processed + len(completed)),
+                        rows=int(len(temp)),
+                        output=str(partial),
+                        workers=int(workers),
+                        delay_seconds=delay_seconds,
                     )
-                    raise
-            if idx % 100 == 0:
-                temp = pd.DataFrame(rows)
-                out.parent.mkdir(parents=True, exist_ok=True)
-                temp.to_parquet(out.with_suffix(".partial.parquet"), index=False)
-                write_manifest(
-                    manifest.with_suffix(".progress.json"),
-                    "running",
-                    year=int(year),
-                    filings_processed=idx,
-                    rows=int(len(temp)),
-                    output=str(out.with_suffix(".partial.parquet")),
-                )
-            time.sleep(delay_seconds)
+        if rows:
+            temp = pd.DataFrame(rows)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            temp.to_parquet(partial, index=False)
         frame = pd.DataFrame(rows)
         out.parent.mkdir(parents=True, exist_ok=True)
         frame.to_parquet(out, index=False)
-        write_manifest(manifest, "success", year=int(year), rows=int(len(frame)), output=str(out))
+        write_manifest(
+            manifest,
+            "success",
+            year=int(year),
+            rows=int(len(frame)),
+            output=str(out),
+            workers=int(workers),
+            delay_seconds=delay_seconds,
+        )
         rows_by_year[str(int(year))] = int(len(frame))
     return rows_by_year
 
@@ -837,7 +893,11 @@ def full(run_id: str) -> dict[str, Any]:
     )
 
     logger.info("pull_sec_item1a")
-    summary["sec_item1a_rows_by_year"] = _sec_item1a_pull(settings.root, delay)
+    summary["sec_item1a_rows_by_year"] = _sec_item1a_pull(
+        settings.root,
+        delay,
+        workers=int(settings.data["runtime"].get("sec_doc_workers", 4)),
+    )
 
     logger.info("build_topic_exposures")
     summary["topic_score_rows_by_year"] = _topic_exposure_build(settings.root, settings.taxonomy)
