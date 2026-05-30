@@ -9,6 +9,7 @@ from typing import Any
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
+import requests
 import yaml
 
 from . import __version__
@@ -295,9 +296,28 @@ def _sec_metadata_pull(
     manifest_path = root / "manifests" / "sec" / "submissions_metadata.json"
     out_path = root / "data" / "sec" / "submissions_metadata.parquet"
     existing = read_json(manifest_path)
-    if existing.get("status") == "success" and out_path.exists():
+    if (
+        existing.get("status") == "success"
+        and existing.get("include_historical") == include_historical
+        and out_path.exists()
+    ):
         return int(existing.get("rows", 0))
+    if out_path.with_suffix(".partial.parquet").exists():
+        try:
+            existing_frame = pd.read_parquet(out_path.with_suffix(".partial.parquet"))
+            existing_mode = read_json(manifest_path.with_suffix(".progress.json")).get(
+                "include_historical"
+            )
+            if existing_mode == include_historical:
+                rows.extend(existing_frame.to_dict("records"))
+        except Exception:
+            rows = []
+    processed = {str(row.get("cik", "")).zfill(10) for row in rows if row.get("cik")}
+    consecutive_failures = 0
     for idx, cik in enumerate(ciks, 1):
+        cik = str(cik).zfill(10)
+        if cik in processed:
+            continue
         try:
             cik_rows = _sec_rows_for_cik(cik, delay_seconds, include_historical)
             rows.extend(
@@ -306,8 +326,35 @@ def _sec_metadata_pull(
                 if row.get("form") in {"10-K", "10-K/A", "10-Q", "10-Q/A"}
                 and start <= str(row.get("filing_date", "")) <= end
             )
+            consecutive_failures = 0
+        except requests.HTTPError as exc:
+            code = exc.response.status_code if exc.response is not None else None
+            write_manifest(
+                manifest_path.with_suffix(".progress.json"),
+                "failed",
+                ciks_processed=idx,
+                rows=int(len(rows)),
+                error_type=type(exc).__name__,
+                status_code=code,
+                include_historical=include_historical,
+            )
+            if code in {403, 429}:
+                raise
+            consecutive_failures += 1
+            if consecutive_failures >= 10:
+                raise
         except Exception:
-            pass
+            consecutive_failures += 1
+            if consecutive_failures >= 10:
+                write_manifest(
+                    manifest_path.with_suffix(".progress.json"),
+                    "failed",
+                    ciks_processed=idx,
+                    rows=int(len(rows)),
+                    error_type="consecutive_sec_metadata_failures",
+                    include_historical=include_historical,
+                )
+                raise
         if idx % 100 == 0:
             temp = pd.DataFrame(rows)
             out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -317,6 +364,7 @@ def _sec_metadata_pull(
                 "running",
                 ciks_processed=idx,
                 rows=int(len(temp)),
+                include_historical=include_historical,
                 output=str(out_path.with_suffix(".partial.parquet")),
             )
         time.sleep(delay_seconds)
@@ -372,6 +420,27 @@ def _sec_item1a_pull(root: Path, delay_seconds: float) -> dict[str, int]:
                     }
                 )
                 failures = 0
+            except requests.HTTPError as exc:
+                code = exc.response.status_code if exc.response is not None else None
+                if code in {403, 429}:
+                    write_manifest(
+                        manifest,
+                        "failed",
+                        rows=int(len(rows)),
+                        reason="sec_block_or_rate_limit",
+                        status_code=code,
+                    )
+                    raise
+                failures += 1
+                if failures >= 25:
+                    write_manifest(
+                        manifest,
+                        "failed",
+                        rows=int(len(rows)),
+                        reason="25_consecutive_sec_fetch_failures",
+                        status_code=code,
+                    )
+                    raise
             except Exception:
                 failures += 1
                 if failures >= 25:
@@ -764,7 +833,7 @@ def full(run_id: str) -> dict[str, Any]:
     delay = float(settings.data["runtime"]["sec_min_delay_seconds"])
     logger.info("pull_sec_metadata ciks=%s", len(ciks))
     summary["sec_metadata_rows"] = _sec_metadata_pull(
-        settings.root, ciks, settings.sample_start, settings.sample_end, delay, include_historical=False
+        settings.root, ciks, settings.sample_start, settings.sample_end, delay, include_historical=True
     )
 
     logger.info("pull_sec_item1a")
