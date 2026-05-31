@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 import os
+import time
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import requests
 
@@ -11,9 +13,26 @@ from .config import load_dotenv
 from .manifest import write_manifest
 
 
-def _get_json(url: str, *, params: dict[str, Any] | None = None, timeout: int = 30) -> dict[str, Any]:
-    response = requests.get(url, params=params, timeout=timeout)
-    response.raise_for_status()
+def _get_json(
+    url: str,
+    *,
+    params: dict[str, Any] | None = None,
+    timeout: int = 30,
+    retries: int = 4,
+) -> dict[str, Any]:
+    retry_statuses = {429, 500, 502, 503, 504}
+    last_status: int | None = None
+    for attempt in range(retries + 1):
+        response = requests.get(url, params=params, timeout=timeout)
+        last_status = response.status_code
+        if response.status_code not in retry_statuses:
+            break
+        if attempt < retries:
+            time.sleep(min(60.0, 2.0 * (attempt + 1)))
+            continue
+        break
+    if not response.ok:
+        raise RuntimeError(f"HTTP {last_status} from {url}")
     return response.json()
 
 
@@ -66,8 +85,12 @@ def api_smoke(manifest_path: Path) -> dict[str, Any]:
                 params={"UserID": bea_key, "method": "GETDATASETLIST", "ResultFormat": "JSON"},
                 timeout=timeout,
             )
-            datasets = payload.get("BEAAPI", {}).get("Results", {}).get("Dataset", [])
-            checks["bea"] = {"ok": True, "datasets": len(datasets)}
+            api = payload.get("BEAAPI", {})
+            if api.get("Error"):
+                checks["bea"] = {"ok": False, "error_type": "BEAAPIError"}
+            else:
+                datasets = api.get("Results", {}).get("Dataset", [])
+                checks["bea"] = {"ok": True, "datasets": len(datasets)}
         else:
             checks["bea"] = {"ok": False, "reason": "missing_key"}
     except Exception as exc:
@@ -118,13 +141,187 @@ def fetch_fred_series(series: list[str], start: str, end: str, out_path: Path, m
                 "observation_start": start,
                 "observation_end": end,
             },
+            retries=6,
         )
         frame = pd.DataFrame(payload.get("observations", []))
         if not frame.empty:
             frame["series_id"] = sid
             frames.append(frame)
+        time.sleep(0.25)
     data = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     out_path.parent.mkdir(parents=True, exist_ok=True)
     data.to_parquet(out_path, index=False)
     write_manifest(manifest_path, "success", rows=int(len(data)), series=series, output=str(out_path))
+    return int(len(data))
+
+
+def fetch_bls_series(
+    series: list[str],
+    start_year: int,
+    end_year: int,
+    out_path: Path,
+    manifest_path: Path,
+) -> int:
+    load_dotenv()
+    if not series:
+        write_manifest(manifest_path, "success", rows=0, series=series, output=str(out_path))
+        return 0
+    body: dict[str, Any] = {
+        "seriesid": series,
+        "startyear": str(start_year),
+        "endyear": str(end_year),
+    }
+    key = os.environ.get("BLS_API_KEY")
+    if key:
+        body["registrationkey"] = key
+    response = requests.post("https://api.bls.gov/publicAPI/v2/timeseries/data/", json=body, timeout=45)
+    response.raise_for_status()
+    payload = response.json()
+    rows: list[dict[str, Any]] = []
+    for item in payload.get("Results", {}).get("series", []):
+        sid = item.get("seriesID")
+        for obs in item.get("data", []):
+            period = str(obs.get("period", ""))
+            if not period.startswith("M") or period == "M13":
+                continue
+            rows.append(
+                {
+                    "series_id": sid,
+                    "date": f"{obs.get('year')}-{period[1:]}-01",
+                    "value": obs.get("value"),
+                    "source": "bls",
+                }
+            )
+    data = pd.DataFrame(rows)
+    if not data.empty:
+        data["date"] = pd.to_datetime(data["date"], errors="coerce")
+        data["value"] = pd.to_numeric(data["value"], errors="coerce")
+        data = data.dropna(subset=["date"]).sort_values(["series_id", "date"])
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    data.to_parquet(out_path, index=False)
+    write_manifest(
+        manifest_path,
+        "success" if payload.get("status") == "REQUEST_SUCCEEDED" else "partial",
+        rows=int(len(data)),
+        series=series,
+        output=str(out_path),
+        api_status=payload.get("status"),
+    )
+    return int(len(data))
+
+
+def fetch_bea_nipa_gdp(start_year: int, end_year: int, out_path: Path, manifest_path: Path) -> int:
+    load_dotenv()
+    key = os.environ.get("BEA_API_USER_ID")
+    if not key:
+        raise RuntimeError("BEA_API_USER_ID is required for BEA pulls")
+    payload = _get_json(
+        "https://apps.bea.gov/api/data",
+        params={
+            "UserID": key,
+            "method": "GETDATA",
+            "DataSetName": "NIPA",
+            "TableName": "T10101",
+            "LineNumber": "1",
+            "Frequency": "Q",
+            "Year": "X",
+            "ResultFormat": "JSON",
+        },
+        timeout=45,
+    )
+    api = payload.get("BEAAPI", {})
+    if api.get("Error"):
+        error = api["Error"]
+        raise RuntimeError(
+            f"BEA API error {error.get('APIErrorCode')}: {error.get('APIErrorDescription')}"
+        )
+    rows = payload.get("BEAAPI", {}).get("Results", {}).get("Data", [])
+    data = pd.DataFrame(rows)
+    if not data.empty:
+        data = data.rename(columns={"TimePeriod": "period", "DataValue": "value"})
+        data["year"] = pd.to_numeric(data["period"].astype(str).str[:4], errors="coerce")
+        data = data[(data["year"] >= start_year) & (data["year"] <= end_year)].copy()
+        data["series_id"] = "BEA_NIPA_T10101_L1_GDP"
+        data["source"] = "bea"
+        data["value"] = pd.to_numeric(
+            data["value"].astype(str).str.replace(",", "", regex=False),
+            errors="coerce",
+        )
+        data["date"] = pd.PeriodIndex(data["period"].astype(str), freq="Q").to_timestamp(how="end").normalize()
+        data = data[["series_id", "period", "date", "year", "value", "source"]].sort_values("period")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    data.to_parquet(out_path, index=False)
+    write_manifest(manifest_path, "success", rows=int(len(data)), output=str(out_path))
+    return int(len(data))
+
+
+def fetch_eia_retail_energy_price(start: str, end: str, out_path: Path, manifest_path: Path) -> int:
+    load_dotenv()
+    key = os.environ.get("EIA_API_KEY")
+    if not key:
+        raise RuntimeError("EIA_API_KEY is required for EIA pulls")
+    payload = _get_json(
+        "https://api.eia.gov/v2/electricity/retail-sales/data/",
+        params={
+            "api_key": key,
+            "frequency": "monthly",
+            "data[0]": "price",
+            "facets[stateid][]": "US",
+            "start": start[:7],
+            "end": end[:7],
+            "offset": 0,
+            "length": 5000,
+        },
+        timeout=45,
+    )
+    rows = payload.get("response", {}).get("data", [])
+    data = pd.DataFrame(rows)
+    if not data.empty:
+        data["series_id"] = "EIA_ELECTRICITY_RETAIL_PRICE_US"
+        data["source"] = "eia"
+        data["date"] = pd.to_datetime(data["period"].astype(str) + "-01", errors="coerce")
+        if "price" in data.columns:
+            data["value"] = pd.to_numeric(data["price"], errors="coerce")
+        data = data[["series_id", "date", "value", "source"]].dropna(subset=["date"]).sort_values("date")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    data.to_parquet(out_path, index=False)
+    write_manifest(manifest_path, "success", rows=int(len(data)), output=str(out_path))
+    return int(len(data))
+
+
+def build_macro_shocks(root: Path, manifest_path: Path) -> int:
+    frames: list[pd.DataFrame] = []
+    for path, source in [
+        (root / "data" / "macro" / "fred_observations.parquet", "fred"),
+        (root / "data" / "macro" / "bls_observations.parquet", "bls"),
+        (root / "data" / "macro" / "bea_nipa_gdp.parquet", "bea"),
+        (root / "data" / "macro" / "eia_observations.parquet", "eia"),
+    ]:
+        if not path.exists():
+            continue
+        frame = pd.read_parquet(path)
+        if frame.empty or not {"series_id", "value"}.issubset(frame.columns):
+            continue
+        date_col = "date" if "date" in frame.columns else "observation_date"
+        if date_col not in frame.columns:
+            continue
+        frame = frame[["series_id", date_col, "value"]].copy()
+        frame = frame.rename(columns={date_col: "date"})
+        frame["source"] = source
+        frames.append(frame)
+    if not frames:
+        data = pd.DataFrame()
+    else:
+        data = pd.concat(frames, ignore_index=True)
+        data["date"] = pd.to_datetime(data["date"], errors="coerce")
+        data["value"] = pd.to_numeric(data["value"].replace(".", np.nan), errors="coerce")
+        data = data.dropna(subset=["series_id", "date", "value"]).sort_values(["series_id", "date"])
+        data["change"] = data.groupby("series_id")["value"].diff()
+        data["pct_change"] = data.groupby("series_id")["value"].pct_change()
+        rolling = data.groupby("series_id")["change"].transform(lambda x: x.rolling(36, min_periods=12).std())
+        data["shock_z36"] = data["change"] / rolling
+    out_path = root / "data" / "macro" / "macro_shocks.parquet"
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    data.to_parquet(out_path, index=False)
+    write_manifest(manifest_path, "success", rows=int(len(data)), output=str(out_path))
     return int(len(data))

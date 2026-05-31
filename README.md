@@ -37,6 +37,17 @@ The baseline project uses WRDS, SEC EDGAR, FRED/ALFRED, BLS, BEA, and EIA. Real 
 and the SEC contact string must never be committed. Copy `.env.example` to `.env` locally
 or on Amarel and fill values there.
 
+The scaled run writes bounded macro pulls for FRED, BLS, BEA, and EIA plus a simple
+monthly macro-shock table under ignored `data/macro/` and `manifests/macro/`.
+SEC archive pulls are rate-limited and resumable by filing year.
+
+## Modeling
+
+The econometric stage produces Fama-MacBeth-style monthly coefficients, exposure
+sorts, a CPU ElasticNet baseline, and a CUDA PyTorch MLP when GPUs are visible.
+On a two-GPU Amarel allocation the PyTorch model uses `DataParallel` and records
+the CUDA device count in the ignored results manifest.
+
 ## Public-Safe Rule
 
 Before any push, run:
@@ -54,6 +65,6 @@ folders are not staged.
 - `configs/`: sample windows, topic taxonomy, and runtime defaults.
 - `scripts/`: Amarel entrypoints that attach to the approved allocation.
 - `docs/`: public-safe documentation pages.
-- `tests/`: parser, topic, and audit smoke tests.
+- `tests/`: parser, topic, audit, and pipeline-helper smoke tests.
 
 Private data, logs, manifests, and artifacts are created only in ignored folders.

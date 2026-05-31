@@ -19,7 +19,14 @@ from .audit import scan_tracked_files
 from .config import load_settings, secret_status
 from .figures import topic_bar
 from .log import setup_logging
-from .macro_data import api_smoke, fetch_fred_series
+from .macro_data import (
+    api_smoke,
+    build_macro_shocks,
+    fetch_bea_nipa_gdp,
+    fetch_bls_series,
+    fetch_eia_retail_energy_price,
+    fetch_fred_series,
+)
 from .manifest import read_json, write_manifest
 from .paths import ensure_project_dirs, run_dir
 from .sec_edgar import (
@@ -72,7 +79,11 @@ def _select_columns(available: list[str], desired: list[str]) -> list[str]:
 def _parquet_tree(path: Path) -> list[Path]:
     if not path.exists():
         return []
-    return sorted(path.rglob("*.parquet"))
+    return sorted(
+        file
+        for file in path.rglob("*.parquet")
+        if ".partial" not in file.name and ".tmp" not in file.name
+    )
 
 
 def _read_parquet_tree(path: Path, columns: list[str] | None = None) -> pd.DataFrame:
@@ -81,6 +92,11 @@ def _read_parquet_tree(path: Path, columns: list[str] | None = None) -> pd.DataF
         return pd.DataFrame()
     frames = [pd.read_parquet(file, columns=columns) for file in files]
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+
+
+def _to_naive_date(series: pd.Series) -> pd.Series:
+    parsed = pd.to_datetime(series, errors="coerce", utc=True, format="mixed")
+    return parsed.dt.tz_convert(None).dt.normalize()
 
 
 def smoke(run_id: str) -> dict[str, Any]:
@@ -566,11 +582,22 @@ def _topic_exposure_build(root: Path, taxonomy: dict[str, Any]) -> dict[str, int
             scores = score_topics(getattr(filing, "item_1a_text", "") or "", taxonomy)
             if scores.empty:
                 continue
+            accepted_at = pd.to_datetime(
+                getattr(filing, "acceptance_datetime", None),
+                errors="coerce",
+                utc=True,
+            )
+            effective_date = (
+                accepted_at.tz_convert(None).normalize().date().isoformat()
+                if pd.notna(accepted_at)
+                else filing.filing_date
+            )
             scores["cik"] = str(filing.cik).zfill(10)
             scores["accession"] = filing.accession
             scores["form"] = filing.form
             scores["filing_date"] = filing.filing_date
             scores["acceptance_datetime"] = filing.acceptance_datetime
+            scores["effective_date"] = effective_date
             scores["item_1a_chars"] = filing.item_1a_chars
             rows.append(scores)
         frame = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
@@ -601,16 +628,24 @@ def _build_monthly_panel(root: Path) -> int:
     if not {"gvkey", "lpermno"}.issubset(ccm.columns):
         return 0
 
-    topics["filing_date"] = pd.to_datetime(topics["filing_date"], errors="coerce")
+    topics["filing_date"] = _to_naive_date(topics["filing_date"])
+    if "effective_date" in topics.columns:
+        topics["effective_date"] = _to_naive_date(topics["effective_date"])
+    else:
+        topics["effective_date"] = pd.NaT
+    if "acceptance_datetime" in topics.columns:
+        accepted = _to_naive_date(topics["acceptance_datetime"])
+        topics["effective_date"] = topics["effective_date"].fillna(accepted)
+    topics["effective_date"] = topics["effective_date"].fillna(topics["filing_date"])
     exposures = (
         topics.pivot_table(
-            index=["cik", "accession", "form", "filing_date"],
+            index=["cik", "accession", "form", "filing_date", "effective_date"],
             columns="topic",
             values="exposure",
             aggfunc="mean",
         )
         .reset_index()
-        .dropna(subset=["filing_date"])
+        .dropna(subset=["effective_date"])
     )
     exposures["cik"] = exposures["cik"].astype(str).str.zfill(10)
     company["cik"] = company["cik"].astype(str).str.extract(r"(\d+)")[0].str.zfill(10)
@@ -631,13 +666,15 @@ def _build_monthly_panel(root: Path) -> int:
     if "linkprim" in ccm.columns:
         ccm = ccm[ccm["linkprim"].isin(["P", "C"])]
     links = filings.merge(ccm, on="gvkey", how="inner")
-    links = links[(links["filing_date"] >= links["linkdt"]) & (links["filing_date"] <= links["linkenddt"])]
+    links = links[(links["effective_date"] >= links["linkdt"]) & (links["effective_date"] <= links["linkenddt"])]
     topic_cols = [
-        col for col in exposures.columns if col not in {"cik", "accession", "form", "filing_date"}
+        col
+        for col in exposures.columns
+        if col not in {"cik", "accession", "form", "filing_date", "effective_date"}
     ]
-    links = links[["permno", "filing_date", "accession", "form", *topic_cols]].dropna(subset=["permno"])
+    links = links[["permno", "effective_date", "accession", "form", *topic_cols]].dropna(subset=["permno"])
     links["permno"] = pd.to_numeric(links["permno"], errors="coerce")
-    links = links.dropna(subset=["permno"]).sort_values(["permno", "filing_date"])
+    links = links.dropna(subset=["permno"]).sort_values(["permno", "effective_date"])
     links["permno"] = links["permno"].astype(int)
 
     crsp["date"] = pd.to_datetime(crsp["date"], errors="coerce")
@@ -683,10 +720,10 @@ def _build_monthly_panel(root: Path) -> int:
 
     panel = pd.merge_asof(
         crsp.sort_values(["date", "permno"]),
-        links.sort_values(["filing_date", "permno"]),
+        links.sort_values(["effective_date", "permno"]),
         by="permno",
         left_on="date",
-        right_on="filing_date",
+        right_on="effective_date",
         direction="backward",
     )
     panel = panel.sort_values(["permno", "date"])
@@ -843,6 +880,101 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
     except Exception as exc:
         metrics["elastic_net_error"] = type(exc).__name__
 
+    try:
+        import torch
+        from torch import nn
+        from torch.utils.data import DataLoader, TensorDataset
+
+        torch.manual_seed(1378)
+        gpu_frame = (
+            panel[["date", "ret_fwd_1m", *xcols]]
+            .replace([np.inf, -np.inf], np.nan)
+            .dropna()
+            .sort_values("date")
+        )
+        if len(gpu_frame) > 2_000_000:
+            gpu_frame = gpu_frame.sample(2_000_000, random_state=1378).sort_values("date")
+        split = int(len(gpu_frame) * 0.8)
+        if split > 1_000 and len(gpu_frame) - split > 200:
+            train = gpu_frame.iloc[:split]
+            test = gpu_frame.iloc[split:]
+            x_train = train[xcols].to_numpy(np.float32)
+            y_train = train["ret_fwd_1m"].to_numpy(np.float32).reshape(-1, 1)
+            x_test = test[xcols].to_numpy(np.float32)
+            y_test = test["ret_fwd_1m"].to_numpy(np.float32)
+            mean = x_train.mean(axis=0, keepdims=True)
+            std = x_train.std(axis=0, keepdims=True)
+            std[std == 0] = 1.0
+            x_train = (x_train - mean) / std
+            x_test = (x_test - mean) / std
+
+            device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+            if device.type == "cuda":
+                torch.set_float32_matmul_precision("medium")
+            model: nn.Module = nn.Sequential(
+                nn.Linear(len(xcols), 64),
+                nn.ReLU(),
+                nn.Dropout(0.10),
+                nn.Linear(64, 32),
+                nn.ReLU(),
+                nn.Linear(32, 1),
+            )
+            cuda_devices = torch.cuda.device_count() if torch.cuda.is_available() else 0
+            if cuda_devices > 1:
+                model = nn.DataParallel(model)
+            model.to(device)
+            dataset = TensorDataset(torch.from_numpy(x_train), torch.from_numpy(y_train))
+            loader = DataLoader(
+                dataset,
+                batch_size=16_384,
+                shuffle=True,
+                pin_memory=device.type == "cuda",
+                num_workers=0,
+            )
+            optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+            loss_fn = nn.MSELoss()
+            model.train()
+            for _epoch in range(8):
+                for xb, yb in loader:
+                    xb = xb.to(device, non_blocking=True)
+                    yb = yb.to(device, non_blocking=True)
+                    optimizer.zero_grad(set_to_none=True)
+                    loss = loss_fn(model(xb), yb)
+                    loss.backward()
+                    optimizer.step()
+            model.eval()
+            preds: list[np.ndarray] = []
+            with torch.no_grad():
+                for start in range(0, len(x_test), 131_072):
+                    xb = torch.from_numpy(x_test[start : start + 131_072]).to(device)
+                    preds.append(model(xb).detach().cpu().numpy().reshape(-1))
+            pred = np.concatenate(preds) if preds else np.array([], dtype=np.float32)
+            ss_res = float(np.square(y_test - pred).sum())
+            ss_tot = float(np.square(y_test - y_test.mean()).sum())
+            metrics.update(
+                {
+                    "torch_mlp_rows": int(len(gpu_frame)),
+                    "torch_mlp_oos_r2": float(1.0 - ss_res / ss_tot) if ss_tot else None,
+                    "torch_device": str(device),
+                    "torch_cuda_devices": int(cuda_devices),
+                    "torch_data_parallel": bool(cuda_devices > 1),
+                }
+            )
+            model_dir = root / "artifacts" / "models"
+            model_dir.mkdir(parents=True, exist_ok=True)
+            state_model = model.module if isinstance(model, nn.DataParallel) else model
+            torch.save(
+                {
+                    "state_dict": state_model.state_dict(),
+                    "xcols": xcols,
+                    "mean": mean.reshape(-1).tolist(),
+                    "std": std.reshape(-1).tolist(),
+                },
+                model_dir / "torch_mlp_return_model.pt",
+            )
+    except Exception as exc:
+        metrics["torch_mlp_error"] = type(exc).__name__
+
     write_manifest(root / "manifests" / "results" / "econometrics_figures.json", "success", **metrics)
     return metrics
 
@@ -973,12 +1105,74 @@ def full(run_id: str) -> dict[str, Any]:
         }
     )
     logger.info("pull_fred_series n=%s", len(macro_series))
-    summary["fred_rows"] = fetch_fred_series(
-        macro_series,
-        settings.sample_start,
-        settings.sample_end,
-        settings.root / "data" / "macro" / "fred_observations.parquet",
-        settings.root / "manifests" / "macro" / "fred_observations.json",
+    fred_manifest = settings.root / "manifests" / "macro" / "fred_observations.json"
+    try:
+        summary["fred_rows"] = fetch_fred_series(
+            macro_series,
+            settings.sample_start,
+            settings.sample_end,
+            settings.root / "data" / "macro" / "fred_observations.parquet",
+            fred_manifest,
+        )
+    except Exception as exc:
+        logger.warning("pull_fred_series_failed type=%s", type(exc).__name__)
+        write_manifest(fred_manifest, "failed", error_type=type(exc).__name__, error=str(exc)[:240])
+        summary["fred_rows"] = 0
+        summary["fred_error"] = type(exc).__name__
+    bls_series = sorted(
+        {
+            sid
+            for topic in settings.data.get("macro_series", {}).values()
+            for sid in topic.get("bls", [])
+        }
+    )
+    logger.info("pull_bls_series n=%s", len(bls_series))
+    bls_manifest = settings.root / "manifests" / "macro" / "bls_observations.json"
+    try:
+        summary["bls_rows"] = fetch_bls_series(
+            bls_series,
+            start_year,
+            end_year,
+            settings.root / "data" / "macro" / "bls_observations.parquet",
+            bls_manifest,
+        )
+    except Exception as exc:
+        logger.warning("pull_bls_series_failed type=%s", type(exc).__name__)
+        write_manifest(bls_manifest, "failed", error_type=type(exc).__name__, error=str(exc)[:240])
+        summary["bls_rows"] = 0
+        summary["bls_error"] = type(exc).__name__
+    logger.info("pull_bea_nipa_gdp")
+    bea_manifest = settings.root / "manifests" / "macro" / "bea_nipa_gdp.json"
+    try:
+        summary["bea_rows"] = fetch_bea_nipa_gdp(
+            start_year,
+            end_year,
+            settings.root / "data" / "macro" / "bea_nipa_gdp.parquet",
+            bea_manifest,
+        )
+    except Exception as exc:
+        logger.warning("pull_bea_nipa_gdp_failed type=%s", type(exc).__name__)
+        write_manifest(bea_manifest, "failed", error_type=type(exc).__name__, error=str(exc)[:240])
+        summary["bea_rows"] = 0
+        summary["bea_error"] = type(exc).__name__
+    logger.info("pull_eia_retail_energy_price")
+    eia_manifest = settings.root / "manifests" / "macro" / "eia_observations.json"
+    try:
+        summary["eia_rows"] = fetch_eia_retail_energy_price(
+            settings.sample_start,
+            settings.sample_end,
+            settings.root / "data" / "macro" / "eia_observations.parquet",
+            eia_manifest,
+        )
+    except Exception as exc:
+        logger.warning("pull_eia_retail_energy_price_failed type=%s", type(exc).__name__)
+        write_manifest(eia_manifest, "failed", error_type=type(exc).__name__, error=str(exc)[:240])
+        summary["eia_rows"] = 0
+        summary["eia_error"] = type(exc).__name__
+    logger.info("build_macro_shocks")
+    summary["macro_shock_rows"] = build_macro_shocks(
+        settings.root,
+        settings.root / "manifests" / "macro" / "macro_shocks.json",
     )
 
     logger.info("build_monthly_panel")
