@@ -1,0 +1,40 @@
+# Proposal Completion Matrix
+
+This page is the public-safe evidence map for the full proposal-grade workflow.
+It should be updated from manifests and release artifacts, not from raw restricted
+data or private logs.
+
+## Scope
+
+The target is the complete SEC Item 1A macro-risk pricing pipeline for U.S.
+common stocks over 2006-2025, including data pulls, Item 1A parsing, topic
+exposures, point-in-time panels, econometrics, ML, figures, documentation, and
+public-safety checks. A partial run or one completed stage is not completion.
+
+## Evidence Checklist
+
+| Requirement | Evidence source | Status |
+| --- | --- | --- |
+| Repository scaffold, package, CLI, configs, tests, docs | Tracked files under `src/`, `configs/`, `tests/`, `docs/` | Implemented |
+| Secrets excluded from git | `.gitignore`, `.env.example`, `sec-risk audit-public`, `git status --ignored` | Implemented; re-run before release |
+| Amarel execution uses approved allocation only | Run logs and command lines using `srun --jobid=5752767 --overlap` | Running |
+| WRDS schema inventory frozen | `configs/schema_map.yml` plus schema manifest | Implemented |
+| Small smoke checks for WRDS, SEC, macro APIs, parser, topics | Smoke run manifest and unit tests | Implemented |
+| Full WRDS CRSP/Compustat/CCM pulls | WRDS manifests and cached Parquet row checks | Implemented for current full run inputs |
+| SEC 10-K/10-Q metadata, 2006-2025 | `manifests/sec/submissions_metadata.json` | Implemented |
+| SEC Item 1A archive extraction, all years | `manifests/sec/item1a/<year>.json` for every year | Running |
+| Topic exposure matrix | `manifests/features/topic_scores/<year>.json` | Pending full Item 1A completion |
+| Macro series and shocks from FRED/BLS/BEA/EIA | `manifests/macro/*.json` | Implemented for current run, verify after full run |
+| Point-in-time monthly panel | `manifests/panel/monthly_panel.json` | Pending topic exposures |
+| Econometric tables and exposure-sorted figures | `manifests/results/econometrics_figures.json`, `artifacts/tables/`, `docs/figures/` | Pending panel |
+| GPU ML model run | Results manifest fields for CUDA device count and model artifact under ignored `artifacts/` | Pending panel |
+| Figure rendering and manual visual review | Nonempty files in `docs/figures/` and visual QA notes | Pending final outputs |
+| Public-safe documentation and release notes | `README.md`, `docs/`, release checklist | In progress |
+| Final secret scan and public-safety audit | `sec-risk audit-public`, exact-key scan, `git status --ignored` | Pending final release |
+
+## Completion Rule
+
+The project is not complete until every pending row above is supported by a
+successful manifest, verified artifact, or explicit documented blocker. Raw
+WRDS/vendor extracts, private manifests, logs, and model artifacts remain ignored
+and must not be committed.
