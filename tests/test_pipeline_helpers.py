@@ -4,6 +4,7 @@ import pandas as pd
 
 from sec_risk_pricing.manifest import read_json
 from sec_risk_pricing.pipeline import (
+    _build_monthly_panel,
     _effective_date_from_record,
     _parquet_tree,
     _score_topic_record,
@@ -82,3 +83,80 @@ def test_topic_exposure_build_writes_manifest(tmp_path: Path):
     manifest = read_json(tmp_path / "manifests" / "features" / "topic_scores" / "2020.json")
     assert manifest["filings"] == 1
     assert manifest["workers"] == 1
+
+
+def test_monthly_panel_uses_effective_dates_and_point_in_time_names(tmp_path: Path):
+    crsp_path = tmp_path / "data" / "wrds" / "crsp_monthly" / "year=2020" / "part.parquet"
+    crsp_path.parent.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {"permno": 10001, "date": "2020-01-31", "ret": 0.01, "dlret": 0.0, "prc": 10.0, "shrout": 100.0},
+            {"permno": 10001, "date": "2020-02-29", "ret": 0.02, "dlret": 0.0, "prc": 11.0, "shrout": 100.0},
+            {"permno": 10002, "date": "2020-02-29", "ret": 0.03, "dlret": 0.0, "prc": 12.0, "shrout": 100.0},
+        ]
+    ).to_parquet(crsp_path, index=False)
+
+    topics_path = tmp_path / "data" / "features" / "topic_scores" / "year=2020" / "part.parquet"
+    topics_path.parent.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {
+                "cik": "0000000123",
+                "accession": "0000000123-20-000001",
+                "form": "10-K",
+                "filing_date": "2020-02-20",
+                "acceptance_datetime": "2020-02-15T18:01:00.000Z",
+                "effective_date": "2020-02-15",
+                "topic": "inflation",
+                "exposure": 0.5,
+            }
+        ]
+    ).to_parquet(topics_path, index=False)
+
+    company_path = tmp_path / "data" / "wrds" / "comp_company_cik.parquet"
+    company_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame([{"cik": "0000000123", "gvkey": "001234"}]).to_parquet(company_path, index=False)
+
+    ccm_path = tmp_path / "data" / "wrds" / "ccm_link" / "year=2020" / "part.parquet"
+    ccm_path.parent.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {
+                "gvkey": "001234",
+                "lpermno": 10001,
+                "linkdt": "2010-01-01",
+                "linkenddt": "2030-01-01",
+                "linktype": "LC",
+                "linkprim": "P",
+            },
+            {
+                "gvkey": "001234",
+                "lpermno": 10002,
+                "linkdt": "2010-01-01",
+                "linkenddt": "2030-01-01",
+                "linktype": "LC",
+                "linkprim": "P",
+            },
+        ]
+    ).to_parquet(ccm_path, index=False)
+
+    names_path = tmp_path / "data" / "wrds" / "crsp_names" / "year=2020" / "part.parquet"
+    names_path.parent.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {"permno": 10001, "namedt": "2010-01-01", "nameendt": "2030-01-01", "shrcd": 10, "exchcd": 1},
+            {"permno": 10002, "namedt": "2010-01-01", "nameendt": "2030-01-01", "shrcd": 12, "exchcd": 1},
+        ]
+    ).to_parquet(names_path, index=False)
+
+    rows = _build_monthly_panel(tmp_path)
+
+    assert rows == 2
+    panel = pd.read_parquet(tmp_path / "data" / "panel" / "monthly_panel.parquet")
+    assert set(panel["permno"]) == {10001}
+    jan = panel.loc[panel["date"] == pd.Timestamp("2020-01-31")].iloc[0]
+    feb = panel.loc[panel["date"] == pd.Timestamp("2020-02-29")].iloc[0]
+    assert pd.isna(jan["inflation"])
+    assert feb["inflation"] == 0.5
+    manifest = read_json(tmp_path / "manifests" / "panel" / "monthly_panel.json")
+    assert manifest["rows"] == 2
