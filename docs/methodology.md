@@ -19,7 +19,8 @@ without changing downstream panel or econometric code.
 
 Baseline tests include sample and topic-validation tables, cross-sectional return
 regressions, rank information coefficients, exposure-sorted portfolio spreads,
-event-month response tables for large macro shocks, crisis-period and size-sample
-robustness slices, sparse predictive models with temporal train/test discipline,
-an optional LightGBM challenger, and a CUDA-backed PyTorch MLP that uses the
-Amarel GPUs during the scaled modeling stage.
+event-month response tables for large macro shocks, sparse daily event-window
+panels around the largest macro shocks, crisis-period and size-sample robustness
+slices, sparse predictive models with temporal train/test discipline, an optional
+LightGBM challenger, and a CUDA-backed PyTorch MLP that uses the Amarel GPUs
+during the scaled modeling stage.

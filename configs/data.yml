@@ -15,6 +15,10 @@ runtime:
   sec_min_delay_seconds: 0.20
   sec_doc_workers: 16
   topic_workers: 16
+  daily_event_pre_days: 5
+  daily_event_post_days: 60
+  daily_event_z_threshold: 2.0
+  daily_event_max_events_per_topic: 40
   api_timeout_seconds: 30
   random_seed: 1378
 

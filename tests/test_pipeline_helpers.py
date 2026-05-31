@@ -4,7 +4,10 @@ import pandas as pd
 
 from sec_risk_pricing.manifest import read_json
 from sec_risk_pricing.pipeline import (
+    _build_daily_event_panel,
     _build_monthly_panel,
+    _collapse_date_ranges,
+    _daily_event_study_tables,
     _effective_date_from_record,
     _event_month_response,
     _future_compound_return,
@@ -38,6 +41,21 @@ def test_effective_date_prefers_acceptance_datetime():
     record = {"acceptance_datetime": "2020-02-03T23:15:01.000Z", "filing_date": "2020-02-04"}
 
     assert _effective_date_from_record(record) == "2020-02-03"
+
+
+def test_collapse_date_ranges_merges_touching_windows():
+    ranges = [
+        (pd.Timestamp("2020-01-10"), pd.Timestamp("2020-01-15")),
+        (pd.Timestamp("2020-01-01"), pd.Timestamp("2020-01-05")),
+        (pd.Timestamp("2020-01-06"), pd.Timestamp("2020-01-08")),
+    ]
+
+    collapsed = _collapse_date_ranges(ranges)
+
+    assert collapsed == [
+        (pd.Timestamp("2020-01-01"), pd.Timestamp("2020-01-08")),
+        (pd.Timestamp("2020-01-10"), pd.Timestamp("2020-01-15")),
+    ]
 
 
 def test_score_topic_record_adds_filing_metadata():
@@ -251,3 +269,103 @@ def test_event_month_response_writes_topic_event_tables(tmp_path: Path):
     assert metrics["event_response_rows"] >= 1
     assert (out_dir / "event_month_local_projection_proxy.csv").exists()
     assert (out_dir / "event_month_response_summary.csv").exists()
+
+
+def test_daily_event_panel_and_study_tables(tmp_path: Path):
+    macro_path = tmp_path / "data" / "macro" / "macro_shocks.parquet"
+    macro_path.parent.mkdir(parents=True)
+    pd.DataFrame(
+        [{"series_id": "FEDFUNDS", "date": "2020-01-15", "shock_z36": 2.5}]
+    ).to_parquet(macro_path, index=False)
+
+    permnos = list(range(10000, 10120))
+    daily_rows = []
+    for permno in permnos:
+        exposure = (permno - permnos[0]) / (permnos[-1] - permnos[0])
+        for date in pd.date_range("2020-01-15", "2020-02-14", freq="D"):
+            ret = 0.0 if date == pd.Timestamp("2020-01-15") else exposure * 0.001
+            daily_rows.append({"permno": permno, "date": date, "ret": ret, "prc": 20.0})
+    daily_path = tmp_path / "data" / "wrds" / "crsp_daily_events" / "year=2020" / "part.parquet"
+    daily_path.parent.mkdir(parents=True)
+    pd.DataFrame(daily_rows).to_parquet(daily_path, index=False)
+
+    topic_rows = []
+    company_rows = []
+    ccm_rows = []
+    names_rows = []
+    for idx, permno in enumerate(permnos):
+        cik = str(1_000_000 + idx).zfill(10)
+        gvkey = f"{idx + 1:06d}"
+        exposure = idx / (len(permnos) - 1)
+        topic_rows.append(
+            {
+                "cik": cik,
+                "accession": f"{cik}-20-000001",
+                "form": "10-K",
+                "filing_date": "2020-01-01",
+                "effective_date": "2020-01-01",
+                "topic": "rates",
+                "exposure": exposure,
+            }
+        )
+        company_rows.append({"cik": cik, "gvkey": gvkey})
+        ccm_rows.append(
+            {
+                "gvkey": gvkey,
+                "lpermno": permno,
+                "linkdt": "2010-01-01",
+                "linkenddt": "2030-01-01",
+                "linktype": "LC",
+                "linkprim": "P",
+            }
+        )
+        names_rows.append(
+            {
+                "permno": permno,
+                "namedt": "2010-01-01",
+                "nameendt": "2030-01-01",
+                "shrcd": 10,
+                "exchcd": 1,
+            }
+        )
+
+    topics_path = tmp_path / "data" / "features" / "topic_scores" / "year=2020" / "part.parquet"
+    topics_path.parent.mkdir(parents=True)
+    pd.DataFrame(topic_rows).to_parquet(topics_path, index=False)
+
+    company_path = tmp_path / "data" / "wrds" / "comp_company_cik.parquet"
+    company_path.parent.mkdir(parents=True, exist_ok=True)
+    pd.DataFrame(company_rows).to_parquet(company_path, index=False)
+
+    ccm_path = tmp_path / "data" / "wrds" / "ccm_link" / "year=2020" / "part.parquet"
+    ccm_path.parent.mkdir(parents=True)
+    pd.DataFrame(ccm_rows).to_parquet(ccm_path, index=False)
+
+    names_path = tmp_path / "data" / "wrds" / "crsp_names" / "year=2020" / "part.parquet"
+    names_path.parent.mkdir(parents=True)
+    pd.DataFrame(names_rows).to_parquet(names_path, index=False)
+
+    rows = _build_daily_event_panel(tmp_path, pre_days=0, post_days=30)
+
+    assert rows == 120 * 31
+    panel = pd.read_parquet(tmp_path / "data" / "panel" / "daily_event_panel.parquet")
+    assert set(panel["event_topic"]) == {"rates"}
+    assert panel["event_topic_exposure"].notna().all()
+    manifest = read_json(tmp_path / "manifests" / "panel" / "daily_event_panel.json")
+    assert manifest["rows"] == rows
+
+    out_dir = tmp_path / "artifacts" / "tables"
+    fig_dir = tmp_path / "artifacts" / "figures"
+    public_fig_dir = tmp_path / "docs" / "figures"
+    metrics = _daily_event_study_tables(
+        tmp_path,
+        out_dir,
+        fig_dir,
+        public_fig_dir,
+        horizons=[1, 5, 20],
+    )
+
+    assert metrics["daily_event_study_rows"] == 3
+    assert (out_dir / "daily_event_study_returns.csv").exists()
+    assert (out_dir / "daily_event_study_summary.csv").exists()
+    assert (public_fig_dir / "rates_daily_event_response.png").exists()

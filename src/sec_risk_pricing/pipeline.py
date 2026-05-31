@@ -262,6 +262,20 @@ def _yearly_wrds_pull(
     return rows_by_year
 
 
+def _collapse_date_ranges(ranges: list[tuple[pd.Timestamp, pd.Timestamp]]) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    if not ranges:
+        return []
+    ordered = sorted((pd.Timestamp(start), pd.Timestamp(end)) for start, end in ranges)
+    collapsed: list[tuple[pd.Timestamp, pd.Timestamp]] = []
+    for start, end in ordered:
+        if not collapsed or start > collapsed[-1][1] + pd.Timedelta(days=1):
+            collapsed.append((start, end))
+            continue
+        prev_start, prev_end = collapsed[-1]
+        collapsed[-1] = (prev_start, max(prev_end, end))
+    return collapsed
+
+
 def _single_wrds_table_pull(
     *,
     root: Path,
@@ -460,6 +474,39 @@ def _read_monthly_factors(root: Path) -> pd.DataFrame:
         if col != "date":
             factors[col] = pd.to_numeric(factors[col], errors="coerce")
     return factors.dropna(subset=["date"]).sort_values("date")
+
+
+def _apply_crsp_names_filter(crsp: pd.DataFrame, names: pd.DataFrame) -> pd.DataFrame:
+    if crsp.empty or names.empty:
+        return crsp
+    names = names.copy()
+    names.columns = [col.lower() for col in names.columns]
+    required = {"permno", "namedt", "nameendt", "shrcd", "exchcd"}
+    if not required.issubset(names.columns):
+        return crsp
+    names["permno"] = pd.to_numeric(names["permno"], errors="coerce")
+    names["namedt"] = pd.to_datetime(names["namedt"], errors="coerce")
+    names["nameendt"] = pd.to_datetime(names["nameendt"], errors="coerce").fillna(
+        pd.Timestamp("2100-01-01")
+    )
+    names["shrcd"] = pd.to_numeric(names["shrcd"], errors="coerce")
+    names["exchcd"] = pd.to_numeric(names["exchcd"], errors="coerce")
+    names = names.dropna(subset=["permno", "namedt"]).sort_values(["namedt", "permno"])
+    names["permno"] = names["permno"].astype(int)
+    names_pt = pd.merge_asof(
+        crsp[["permno", "date"]].sort_values(["date", "permno"]),
+        names[["permno", "namedt", "nameendt", "shrcd", "exchcd"]],
+        by="permno",
+        left_on="date",
+        right_on="namedt",
+        direction="backward",
+    )
+    keep = (
+        (names_pt["date"] <= names_pt["nameendt"])
+        & names_pt["shrcd"].isin([10, 11])
+        & names_pt["exchcd"].isin([1, 2, 3])
+    )
+    return crsp.loc[keep.to_numpy()].copy()
 
 
 def _sec_rows_for_cik(cik: str, delay_seconds: float, include_historical: bool) -> list[dict[str, Any]]:
@@ -850,33 +897,7 @@ def _build_monthly_panel(root: Path) -> int:
     crsp["permno"] = pd.to_numeric(crsp["permno"], errors="coerce")
     crsp = crsp.dropna(subset=["permno", "date"]).sort_values(["date", "permno"])
     crsp["permno"] = crsp["permno"].astype(int)
-    if not names.empty:
-        names.columns = [col.lower() for col in names.columns]
-        if {"permno", "namedt", "nameendt", "shrcd", "exchcd"}.issubset(names.columns):
-            names["permno"] = pd.to_numeric(names["permno"], errors="coerce")
-            names["namedt"] = pd.to_datetime(names["namedt"], errors="coerce")
-            names["nameendt"] = pd.to_datetime(names["nameendt"], errors="coerce").fillna(
-                pd.Timestamp("2100-01-01")
-            )
-            names["shrcd"] = pd.to_numeric(names["shrcd"], errors="coerce")
-            names["exchcd"] = pd.to_numeric(names["exchcd"], errors="coerce")
-            names = names.dropna(subset=["permno", "namedt"]).sort_values(["namedt", "permno"])
-            names["permno"] = names["permno"].astype(int)
-            name_cols = ["permno", "namedt", "nameendt", "shrcd", "exchcd"]
-            names_pt = pd.merge_asof(
-                crsp[["permno", "date"]].sort_values(["date", "permno"]),
-                names[name_cols],
-                by="permno",
-                left_on="date",
-                right_on="namedt",
-                direction="backward",
-            )
-            keep = (
-                (names_pt["date"] <= names_pt["nameendt"])
-                & names_pt["shrcd"].isin([10, 11])
-                & names_pt["exchcd"].isin([1, 2, 3])
-            )
-            crsp = crsp.loc[keep.to_numpy()].copy()
+    crsp = _apply_crsp_names_filter(crsp, names)
     for col in ["ret", "retx", "dlret", "prc", "shrout"]:
         if col in crsp.columns:
             crsp[col] = pd.to_numeric(crsp[col], errors="coerce")
@@ -1063,6 +1084,316 @@ def _shock_topic(series_id: str) -> str | None:
     if any(key in sid for key in ["NFCI", "CREDIT"]):
         return "financing"
     return None
+
+
+def _macro_event_frame(
+    root: Path,
+    threshold: float = 1.5,
+    max_events_per_topic: int | None = None,
+) -> pd.DataFrame:
+    shocks_path = root / "data" / "macro" / "macro_shocks.parquet"
+    if not shocks_path.exists():
+        return pd.DataFrame()
+    shocks = pd.read_parquet(shocks_path)
+    if shocks.empty or not {"series_id", "date", "shock_z36"}.issubset(shocks.columns):
+        return pd.DataFrame()
+    shocks = shocks.copy()
+    shocks["topic"] = shocks["series_id"].astype(str).map(_shock_topic)
+    shocks["event_date"] = pd.to_datetime(shocks["date"], errors="coerce").dt.normalize()
+    shocks["shock_z36"] = pd.to_numeric(shocks["shock_z36"], errors="coerce")
+    shocks = shocks.dropna(subset=["topic", "event_date", "shock_z36"])
+    shocks = shocks[shocks["shock_z36"].abs() >= threshold]
+    if shocks.empty:
+        return pd.DataFrame()
+    events = (
+        shocks[["event_date", "topic", "series_id", "shock_z36"]]
+        .drop_duplicates()
+        .sort_values(["event_date", "topic", "series_id"])
+        .reset_index(drop=True)
+    )
+    if max_events_per_topic and max_events_per_topic > 0:
+        events["_abs_shock"] = events["shock_z36"].abs()
+        events = (
+            events.sort_values(["topic", "_abs_shock"], ascending=[True, False])
+            .groupby("topic", group_keys=False)
+            .head(max_events_per_topic)
+            .drop(columns=["_abs_shock"])
+            .sort_values(["event_date", "topic", "series_id"])
+            .reset_index(drop=True)
+        )
+    return events
+
+
+def _event_window_ranges(
+    events: pd.DataFrame, pre_days: int = 5, post_days: int = 60
+) -> list[tuple[pd.Timestamp, pd.Timestamp]]:
+    ranges = [
+        (
+            pd.Timestamp(row.event_date) - pd.Timedelta(days=pre_days),
+            pd.Timestamp(row.event_date) + pd.Timedelta(days=post_days),
+        )
+        for row in events.itertuples(index=False)
+    ]
+    return _collapse_date_ranges(ranges)
+
+
+def _pull_crsp_daily_event_windows(
+    root: Path,
+    schema: dict[str, Any],
+    *,
+    pre_days: int = 5,
+    post_days: int = 60,
+    event_threshold: float = 1.5,
+    max_events_per_topic: int | None = None,
+) -> dict[str, int]:
+    events = _macro_event_frame(
+        root,
+        threshold=event_threshold,
+        max_events_per_topic=max_events_per_topic,
+    )
+    summary_manifest = root / "manifests" / "wrds" / "crsp_daily_events.json"
+    if events.empty:
+        write_manifest(summary_manifest, "success", rows=0, event_count=0, reason="no_macro_events")
+        return {}
+    selected = schema.get("selected", {}).get("crsp_daily")
+    lib, table = _split_table(selected)
+    if not lib or not table:
+        write_manifest(summary_manifest, "failed", rows=0, event_count=int(len(events)), reason="missing_crsp_daily_table")
+        return {}
+    available = _available_columns(schema, "crsp_daily")
+    cols = _select_columns(available, ["permno", "permco", "date", "ret", "retx", "prc", "vol"])
+    if "date" not in cols and "date" in available:
+        cols.append("date")
+    if not {"permno", "date", "ret"}.issubset(set(cols)):
+        write_manifest(
+            summary_manifest,
+            "failed",
+            rows=0,
+            event_count=int(len(events)),
+            reason="missing_required_crsp_daily_columns",
+            columns=cols,
+        )
+        return {}
+
+    intervals = _event_window_ranges(events, pre_days=pre_days, post_days=post_days)
+    intervals_by_year: dict[int, list[tuple[pd.Timestamp, pd.Timestamp]]] = {}
+    for start, end in intervals:
+        for year in range(start.year, end.year + 1):
+            year_start = pd.Timestamp(f"{year}-01-01")
+            year_end = pd.Timestamp(f"{year}-12-31")
+            clipped_start = max(start, year_start)
+            clipped_end = min(end, year_end)
+            if clipped_start <= clipped_end:
+                intervals_by_year.setdefault(year, []).append((clipped_start, clipped_end))
+
+    db = connect_wrds()
+    rows_by_year: dict[str, int] = {}
+    try:
+        for year, year_intervals in sorted(intervals_by_year.items()):
+            out = root / "data" / "wrds" / "crsp_daily_events" / f"year={year}" / "part.parquet"
+            manifest = root / "manifests" / "wrds" / "crsp_daily_events" / f"{year}.json"
+            existing = read_json(manifest)
+            if existing.get("status") == "success" and out.exists():
+                rows_by_year[str(year)] = int(existing.get("rows", 0))
+                continue
+            collapsed = _collapse_date_ranges(year_intervals)
+            predicates = [
+                f"(date between '{start.date().isoformat()}' and '{end.date().isoformat()}')"
+                for start, end in collapsed
+            ]
+            query = f"select {', '.join(cols)} from {lib}.{table} where " + " or ".join(predicates)
+            frame = db.raw_sql(query)
+            if not frame.empty and "date" in frame.columns:
+                frame["date"] = pd.to_datetime(frame["date"], errors="coerce")
+                keep = pd.Series(False, index=frame.index)
+                for start, end in collapsed:
+                    keep = keep | ((frame["date"] >= start) & (frame["date"] <= end))
+                frame = frame.loc[keep].copy()
+            out.parent.mkdir(parents=True, exist_ok=True)
+            tmp = out.with_suffix(out.suffix + ".tmp")
+            frame.to_parquet(tmp, index=False)
+            os.replace(tmp, out)
+            write_manifest(
+                manifest,
+                "success",
+                rows=int(len(frame)),
+                columns=list(frame.columns),
+                output=str(out),
+                query=query,
+                event_count=int(len(events)),
+                intervals=[(str(start.date()), str(end.date())) for start, end in collapsed],
+            )
+            rows_by_year[str(year)] = int(len(frame))
+    finally:
+        db.close()
+    write_manifest(
+        summary_manifest,
+        "success",
+        rows=int(sum(rows_by_year.values())),
+        rows_by_year=rows_by_year,
+        event_count=int(len(events)),
+        pre_days=int(pre_days),
+        post_days=int(post_days),
+        event_threshold=float(event_threshold),
+        max_events_per_topic=max_events_per_topic,
+    )
+    return rows_by_year
+
+
+def _firm_topic_link_table(root: Path) -> tuple[pd.DataFrame, list[str]]:
+    topics = _read_parquet_tree(root / "data" / "features" / "topic_scores")
+    company_path = root / "data" / "wrds" / "comp_company_cik.parquet"
+    ccm = _read_parquet_tree(root / "data" / "wrds" / "ccm_link")
+    if topics.empty or not company_path.exists() or ccm.empty:
+        return pd.DataFrame(), []
+    company = pd.read_parquet(company_path)
+    topics.columns = [col.lower() for col in topics.columns]
+    company.columns = [col.lower() for col in company.columns]
+    ccm.columns = [col.lower() for col in ccm.columns]
+    if not {"cik", "gvkey"}.issubset(company.columns) or not {"gvkey", "lpermno"}.issubset(ccm.columns):
+        return pd.DataFrame(), []
+    topics["filing_date"] = _to_naive_date(topics["filing_date"])
+    if "effective_date" in topics.columns:
+        topics["effective_date"] = _to_naive_date(topics["effective_date"])
+    else:
+        topics["effective_date"] = pd.NaT
+    if "acceptance_datetime" in topics.columns:
+        topics["effective_date"] = topics["effective_date"].fillna(_to_naive_date(topics["acceptance_datetime"]))
+    topics["effective_date"] = topics["effective_date"].fillna(topics["filing_date"])
+    exposures = (
+        topics.pivot_table(
+            index=["cik", "accession", "form", "filing_date", "effective_date"],
+            columns="topic",
+            values="exposure",
+            aggfunc="mean",
+        )
+        .reset_index()
+        .dropna(subset=["effective_date"])
+    )
+    topic_cols = [
+        col
+        for col in exposures.columns
+        if col not in {"cik", "accession", "form", "filing_date", "effective_date"}
+    ]
+    exposures["cik"] = exposures["cik"].astype(str).str.zfill(10)
+    company["cik"] = company["cik"].astype(str).str.extract(r"(\d+)")[0].str.zfill(10)
+    company = company.dropna(subset=["cik", "gvkey"]).drop_duplicates(["cik", "gvkey"])
+    filings = exposures.merge(company[["cik", "gvkey"]], on="cik", how="left").dropna(subset=["gvkey"])
+
+    ccm = ccm.rename(columns={"lpermno": "permno"})
+    if "linkdt" in ccm.columns:
+        ccm["linkdt"] = pd.to_datetime(ccm["linkdt"], errors="coerce")
+    else:
+        ccm["linkdt"] = pd.Timestamp("1900-01-01")
+    if "linkenddt" in ccm.columns:
+        ccm["linkenddt"] = pd.to_datetime(ccm["linkenddt"], errors="coerce").fillna(
+            pd.Timestamp("2100-01-01")
+        )
+    else:
+        ccm["linkenddt"] = pd.Timestamp("2100-01-01")
+    if "linktype" in ccm.columns:
+        ccm = ccm[ccm["linktype"].isin(["LU", "LC", "LS"])]
+    if "linkprim" in ccm.columns:
+        ccm = ccm[ccm["linkprim"].isin(["P", "C"])]
+    links = filings.merge(ccm, on="gvkey", how="inner")
+    links = links[(links["effective_date"] >= links["linkdt"]) & (links["effective_date"] <= links["linkenddt"])]
+    links = links[["permno", "effective_date", "accession", "form", *topic_cols]].dropna(subset=["permno"])
+    links["permno"] = pd.to_numeric(links["permno"], errors="coerce")
+    links = links.dropna(subset=["permno"]).sort_values(["permno", "effective_date"])
+    links["permno"] = links["permno"].astype(int)
+    return links, topic_cols
+
+
+def _build_daily_event_panel(
+    root: Path,
+    pre_days: int = 5,
+    post_days: int = 60,
+    event_threshold: float = 1.5,
+    max_events_per_topic: int | None = None,
+) -> int:
+    daily = _read_parquet_tree(root / "data" / "wrds" / "crsp_daily_events")
+    events = _macro_event_frame(
+        root,
+        threshold=event_threshold,
+        max_events_per_topic=max_events_per_topic,
+    )
+    links, topic_cols = _firm_topic_link_table(root)
+    names = _read_parquet_tree(root / "data" / "wrds" / "crsp_names")
+    if daily.empty or events.empty or links.empty or not topic_cols:
+        return 0
+    daily.columns = [col.lower() for col in daily.columns]
+    if not {"permno", "date", "ret"}.issubset(daily.columns):
+        return 0
+    daily["date"] = pd.to_datetime(daily["date"], errors="coerce").dt.normalize()
+    daily["permno"] = pd.to_numeric(daily["permno"], errors="coerce")
+    daily = daily.dropna(subset=["permno", "date"]).sort_values(["date", "permno"])
+    daily["permno"] = daily["permno"].astype(int)
+    for col in ["ret", "retx", "prc", "vol"]:
+        if col in daily.columns:
+            daily[col] = pd.to_numeric(daily[col], errors="coerce")
+    daily["ret_adj"] = daily["ret"]
+    daily = _apply_crsp_names_filter(daily, names)
+
+    links = links.sort_values(["effective_date", "permno"])
+    panels: list[pd.DataFrame] = []
+    for event_id, row in enumerate(events.itertuples(index=False), start=1):
+        event_date = pd.Timestamp(row.event_date)
+        topic = str(row.topic)
+        if topic not in topic_cols:
+            continue
+        start = event_date - pd.Timedelta(days=pre_days)
+        end = event_date + pd.Timedelta(days=post_days)
+        window = daily[(daily["date"] >= start) & (daily["date"] <= end)].copy()
+        if window.empty:
+            continue
+        snapshot_base = (
+            window[["permno"]]
+            .drop_duplicates()
+            .assign(event_date=event_date)
+            .sort_values(["event_date", "permno"])
+        )
+        snapshot = pd.merge_asof(
+            snapshot_base,
+            links,
+            by="permno",
+            left_on="event_date",
+            right_on="effective_date",
+            direction="backward",
+        )
+        snapshot = snapshot.dropna(subset=[topic])
+        if snapshot.empty:
+            continue
+        event_panel = window.merge(
+            snapshot[["permno", "accession", "form", *topic_cols]],
+            on="permno",
+            how="inner",
+        )
+        event_panel["event_id"] = event_id
+        event_panel["event_date"] = event_date
+        event_panel["event_topic"] = topic
+        event_panel["series_id"] = str(row.series_id)
+        event_panel["event_shock_z36"] = float(row.shock_z36)
+        event_panel["horizon_days"] = (event_panel["date"] - event_date).dt.days
+        event_panel["event_topic_exposure"] = event_panel[topic]
+        panels.append(event_panel)
+    panel = pd.concat(panels, ignore_index=True) if panels else pd.DataFrame()
+    out = root / "data" / "panel" / "daily_event_panel.parquet"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    panel.to_parquet(out, index=False)
+    write_manifest(
+        root / "manifests" / "panel" / "daily_event_panel.json",
+        "success",
+        rows=int(len(panel)),
+        events=int(panel["event_id"].nunique()) if not panel.empty else 0,
+        permnos=int(panel["permno"].nunique()) if not panel.empty and "permno" in panel.columns else 0,
+        topic_columns=topic_cols,
+        pre_days=int(pre_days),
+        post_days=int(post_days),
+        event_threshold=float(event_threshold),
+        max_events_per_topic=max_events_per_topic,
+        output=str(out),
+    )
+    return int(len(panel))
 
 
 def _future_compound_return(panel: pd.DataFrame, months: int) -> pd.Series:
@@ -1304,6 +1635,99 @@ def _factor_adjusted_long_short(
     }
 
 
+def _daily_event_study_tables(
+    root: Path,
+    out_dir: Path,
+    fig_dir: Path,
+    public_fig_dir: Path,
+    horizons: list[int] | None = None,
+) -> dict[str, Any]:
+    path = root / "data" / "panel" / "daily_event_panel.parquet"
+    if not path.exists():
+        return {"daily_event_panel_rows": 0}
+    out_dir.mkdir(parents=True, exist_ok=True)
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    public_fig_dir.mkdir(parents=True, exist_ok=True)
+    panel = pd.read_parquet(path)
+    if panel.empty or not {"event_id", "permno", "ret_adj", "event_topic_exposure"}.issubset(panel.columns):
+        return {"daily_event_panel_rows": int(len(panel))}
+    horizons = horizons or [1, 5, 20, 60]
+    panel = panel.copy()
+    panel["ret_adj"] = pd.to_numeric(panel["ret_adj"], errors="coerce")
+    panel["event_topic_exposure"] = pd.to_numeric(panel["event_topic_exposure"], errors="coerce")
+    panel["horizon_days"] = pd.to_numeric(panel["horizon_days"], errors="coerce")
+    rows: list[dict[str, Any]] = []
+    for horizon in horizons:
+        hframe = panel[(panel["horizon_days"] >= 1) & (panel["horizon_days"] <= horizon)].dropna(
+            subset=["ret_adj", "event_topic_exposure"]
+        )
+        if hframe.empty:
+            continue
+        firm_event = (
+            hframe.groupby(["event_id", "permno", "event_topic", "series_id", "event_shock_z36", "event_topic_exposure"])[
+                "ret_adj"
+            ]
+            .apply(lambda x: (1 + x.fillna(0)).prod() - 1)
+            .rename("event_return")
+            .reset_index()
+        )
+        for event_id, group in firm_event.groupby("event_id"):
+            if len(group) < 50 or group["event_topic_exposure"].nunique() < 5:
+                continue
+            try:
+                bucket = pd.qcut(group["event_topic_exposure"], 5, labels=False, duplicates="drop")
+            except ValueError:
+                continue
+            tmp = group.assign(bucket=bucket)
+            high = tmp.loc[tmp["bucket"] == tmp["bucket"].max(), "event_return"].mean()
+            low = tmp.loc[tmp["bucket"] == tmp["bucket"].min(), "event_return"].mean()
+            first = group.iloc[0]
+            rows.append(
+                {
+                    "event_id": int(event_id),
+                    "topic": str(first["event_topic"]),
+                    "series_id": str(first["series_id"]),
+                    "shock_z36": float(first["event_shock_z36"]),
+                    "horizon_days": int(horizon),
+                    "high_minus_low": float(high - low),
+                    "n": int(len(group)),
+                }
+            )
+    event_table = pd.DataFrame(rows)
+    if event_table.empty:
+        return {"daily_event_panel_rows": int(len(panel)), "daily_event_study_rows": 0}
+    event_table.to_csv(out_dir / "daily_event_study_returns.csv", index=False)
+    summary = (
+        event_table.groupby(["topic", "horizon_days"])["high_minus_low"]
+        .agg(["mean", "std", "count"])
+        .reset_index()
+        .rename(columns={"count": "events"})
+    )
+    denom = (summary["std"] / np.sqrt(summary["events"])).replace(0, np.nan)
+    summary["t_stat_naive"] = summary["mean"] / denom
+    summary.to_csv(out_dir / "daily_event_study_summary.csv", index=False)
+
+    lead = str(summary.sort_values("events", ascending=False).iloc[0]["topic"])
+    lead_summary = summary[summary["topic"] == lead].sort_values("horizon_days")
+    if not lead_summary.empty:
+        fig, ax = plt.subplots(figsize=(8, 5))
+        ax.plot(lead_summary["horizon_days"], lead_summary["mean"], marker="o", color="#2f6f6d")
+        ax.axhline(0, color="#333333", linewidth=0.8)
+        ax.set_title(f"{lead.title()} Daily Event Response")
+        ax.set_xlabel("Days after event")
+        ax.set_ylabel("High-minus-low return")
+        ax.grid(alpha=0.25)
+        fig.tight_layout()
+        for dest in [fig_dir / f"{lead}_daily_event_response.png", public_fig_dir / f"{lead}_daily_event_response.png"]:
+            fig.savefig(dest, dpi=180)
+        plt.close(fig)
+    return {
+        "daily_event_panel_rows": int(len(panel)),
+        "daily_event_study_rows": int(len(event_table)),
+        "daily_event_study_topics": int(event_table["topic"].nunique()),
+    }
+
+
 def _econometrics_and_figures(root: Path) -> dict[str, Any]:
     panel_path = root / "data" / "panel" / "monthly_panel.parquet"
     if not panel_path.exists():
@@ -1409,6 +1833,7 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
     metrics.update(_decile_spread_table(panel, topic_cols, out_dir, fig_dir, public_fig_dir, target_col))
     metrics.update(_factor_adjusted_long_short(root, ls, out_dir, lead))
     metrics.update(_event_month_response(root, panel, topic_cols, out_dir))
+    metrics.update(_daily_event_study_tables(root, out_dir, fig_dir, public_fig_dir))
     metrics.update(_robustness_summary(panel, topic_cols, out_dir, target_col))
     try:
         from sklearn.linear_model import ElasticNetCV
@@ -1777,6 +2202,20 @@ def full(run_id: str) -> dict[str, Any]:
         settings.root,
         settings.root / "manifests" / "macro" / "macro_shocks.json",
     )
+    daily_event_pre_days = int(settings.data["runtime"].get("daily_event_pre_days", 5))
+    daily_event_post_days = int(settings.data["runtime"].get("daily_event_post_days", 60))
+    daily_event_threshold = float(settings.data["runtime"].get("daily_event_z_threshold", 2.0))
+    daily_event_max_events = settings.data["runtime"].get("daily_event_max_events_per_topic", 40)
+    daily_event_max_events = int(daily_event_max_events) if daily_event_max_events else None
+    logger.info("pull_crsp_daily_event_windows")
+    summary["crsp_daily_event_rows_by_year"] = _pull_crsp_daily_event_windows(
+        settings.root,
+        schema,
+        pre_days=daily_event_pre_days,
+        post_days=daily_event_post_days,
+        event_threshold=daily_event_threshold,
+        max_events_per_topic=daily_event_max_events,
+    )
 
     logger.info("pull_french_factors")
     summary["french_factor_rows"] = fetch_french_factors(
@@ -1788,6 +2227,14 @@ def full(run_id: str) -> dict[str, Any]:
 
     logger.info("build_monthly_panel")
     summary["monthly_panel_rows"] = _build_monthly_panel(settings.root)
+    logger.info("build_daily_event_panel")
+    summary["daily_event_panel_rows"] = _build_daily_event_panel(
+        settings.root,
+        pre_days=daily_event_pre_days,
+        post_days=daily_event_post_days,
+        event_threshold=daily_event_threshold,
+        max_events_per_topic=daily_event_max_events,
+    )
 
     logger.info("econometrics_and_figures")
     summary["results"] = _econometrics_and_figures(settings.root)

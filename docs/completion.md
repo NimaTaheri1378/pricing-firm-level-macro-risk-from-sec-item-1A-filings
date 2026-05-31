@@ -27,11 +27,12 @@ public-safety checks. A partial run or one completed stage is not completion.
 | Macro series and shocks from FRED/BLS/BEA/EIA | `manifests/macro/*.json` | Implemented for current run, verify after full run |
 | Benchmark Fama-French factors | `manifests/factors/french_factors_monthly.json`, panel `factor_columns` | Pending full run factor pull |
 | Point-in-time monthly panel | `manifests/panel/monthly_panel.json` | Pending topic exposures |
+| Sparse daily CRSP event-window panel | `manifests/wrds/crsp_daily_events.json`, `manifests/panel/daily_event_panel.json` | Pending macro shocks and topic exposures |
 | Lagged Compustat controls and exposure-change variables | Panel manifest fields `accounting_controls` and `exposure_change_columns` | Pending panel |
 | Sample and topic-validation tables | `artifacts/tables/sample_counts_by_year.csv`, `topic_validation_summary.csv`, `topic_exposure_by_year.csv` | Pending panel |
 | Econometric tables and exposure-sorted figures | `manifests/results/econometrics_figures.json`, `artifacts/tables/`, `docs/figures/` | Pending panel |
 | Factor-adjusted portfolio alphas | `artifacts/tables/<topic>_factor_adjusted_long_short.csv` | Pending panel |
-| Rank-IC, decile spread, event-response, and robustness tables | `artifacts/tables/rank_ic_*`, `topic_decile_*`, `event_month_*`, `robustness_summary.csv` | Pending panel |
+| Rank-IC, decile spread, event-response, and robustness tables | `artifacts/tables/rank_ic_*`, `topic_decile_*`, `event_month_*`, `daily_event_*`, `robustness_summary.csv` | Pending panel |
 | Predictive ML models | ElasticNet, optional LightGBM feature importance, and CUDA MLP metrics in results manifest | Pending panel |
 | GPU ML model run | Results manifest fields for CUDA device count and model artifact under ignored `artifacts/` | Pending panel |
 | Figure rendering and manual visual review | Nonempty files in `docs/figures/` and visual QA notes | Pending final outputs |
