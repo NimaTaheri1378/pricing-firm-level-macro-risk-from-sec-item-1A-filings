@@ -35,7 +35,7 @@ public-safety checks. A partial run or one completed stage is not completion.
 | Rank-IC, decile spread, event-response, and robustness tables | `artifacts/tables/rank_ic_*`, `topic_decile_*`, `event_month_*`, `daily_event_*`, `robustness_summary.csv` | Pending panel |
 | Predictive ML models | ElasticNet, optional LightGBM feature importance, and CUDA MLP metrics in results manifest | Pending panel |
 | GPU ML model run | Results manifest fields for CUDA device count and model artifact under ignored `artifacts/` | Pending panel |
-| Figure rendering and manual visual review | Nonempty files in `docs/figures/` and visual QA notes | Pending final outputs |
+| Figure rendering and manual visual review | `manifests/results/figure_quality.json`, nonempty files in `docs/figures/`, and visual QA notes | Pending final outputs |
 | Public-safe documentation and release notes | `README.md`, `docs/`, release checklist | In progress |
 | Final secret scan and public-safety audit | `sec-risk audit-public`, exact-key scan, `git status --ignored` | Pending final release |
 

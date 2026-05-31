@@ -16,4 +16,5 @@ Expected public-safe outputs:
 
 No empirical claim should be added to this page until the corresponding manifest,
 table, and figure have been regenerated from the full run and checked for public
-safety.
+safety. The figure-quality manifest should show readable, nonempty PNGs before
+any figure is treated as publication-ready.

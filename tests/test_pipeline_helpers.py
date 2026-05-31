@@ -1,5 +1,6 @@
 from pathlib import Path
 
+import matplotlib.pyplot as plt
 import pandas as pd
 
 from sec_risk_pricing.manifest import read_json, write_manifest
@@ -10,6 +11,7 @@ from sec_risk_pricing.pipeline import (
     _daily_event_study_tables,
     _effective_date_from_record,
     _event_month_response,
+    _figure_quality_checks,
     _future_compound_return,
     _parquet_tree,
     _score_topic_record,
@@ -337,6 +339,25 @@ def test_event_month_response_writes_topic_event_tables(tmp_path: Path):
     assert metrics["event_response_rows"] >= 1
     assert (out_dir / "event_month_local_projection_proxy.csv").exists()
     assert (out_dir / "event_month_response_summary.csv").exists()
+
+
+def test_figure_quality_checks_writes_manifest(tmp_path: Path):
+    fig_dir = tmp_path / "docs" / "figures"
+    fig_dir.mkdir(parents=True)
+    fig, ax = plt.subplots(figsize=(3, 2))
+    ax.plot([0, 1], [0, 1])
+    fig.tight_layout()
+    fig.savefig(fig_dir / "check.png", dpi=100)
+    plt.close(fig)
+
+    metrics = _figure_quality_checks(tmp_path)
+
+    manifest = read_json(tmp_path / "manifests" / "results" / "figure_quality.json")
+    table = pd.read_csv(tmp_path / "artifacts" / "tables" / "figure_quality_checks.csv")
+    assert metrics["figure_quality_pass"] is True
+    assert manifest["status"] == "success"
+    assert table.loc[0, "bytes"] > 0
+    assert table.loc[0, "pixel_std"] > 0
 
 
 def test_daily_event_panel_and_study_tables(tmp_path: Path):

@@ -1790,6 +1790,62 @@ def _daily_event_study_tables(
     }
 
 
+def _figure_quality_checks(root: Path) -> dict[str, Any]:
+    figure_paths = sorted(
+        {
+            *list((root / "artifacts" / "figures").glob("*.png")),
+            *list((root / "docs" / "figures").glob("*.png")),
+        }
+    )
+    rows: list[dict[str, Any]] = []
+    for path in figure_paths:
+        row: dict[str, Any] = {
+            "path": str(path.relative_to(root)),
+            "bytes": int(path.stat().st_size),
+            "readable": False,
+            "height": None,
+            "width": None,
+            "pixel_std": None,
+        }
+        try:
+            image = plt.imread(path)
+            row["readable"] = True
+            row["height"] = int(image.shape[0]) if image.ndim >= 2 else None
+            row["width"] = int(image.shape[1]) if image.ndim >= 2 else None
+            row["pixel_std"] = float(np.nanstd(image))
+        except Exception as exc:
+            row["error_type"] = type(exc).__name__
+        rows.append(row)
+    table = pd.DataFrame(rows)
+    out = root / "artifacts" / "tables" / "figure_quality_checks.csv"
+    out.parent.mkdir(parents=True, exist_ok=True)
+    table.to_csv(out, index=False)
+    if table.empty:
+        passing = False
+        nonempty = 0
+    else:
+        nonempty = int((table["bytes"] > 0).sum())
+        passing = bool(
+            table["readable"].all()
+            and (table["bytes"] > 0).all()
+            and table["height"].notna().all()
+            and table["width"].notna().all()
+            and (table["pixel_std"].fillna(0) > 0).all()
+        )
+    write_manifest(
+        root / "manifests" / "results" / "figure_quality.json",
+        "success" if passing else "partial",
+        figures=int(len(table)),
+        nonempty_figures=nonempty,
+        output=str(out),
+    )
+    return {
+        "figure_quality_rows": int(len(table)),
+        "figure_quality_pass": passing,
+        "public_figure_count": int(len(list((root / "docs" / "figures").glob("*.png")))),
+    }
+
+
 def _econometrics_and_figures(root: Path) -> dict[str, Any]:
     panel_path = root / "data" / "panel" / "monthly_panel.parquet"
     if not panel_path.exists():
@@ -2061,6 +2117,7 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
     except Exception as exc:
         metrics["torch_mlp_error"] = type(exc).__name__
 
+    metrics.update(_figure_quality_checks(root))
     write_manifest(root / "manifests" / "results" / "econometrics_figures.json", "success", **metrics)
     return metrics
 
