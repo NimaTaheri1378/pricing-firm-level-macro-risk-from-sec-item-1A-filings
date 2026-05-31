@@ -45,6 +45,25 @@ from .wrds_access import connect_wrds, discover_schema, raw_sql_to_parquet, smok
 
 _TOPIC_WORKER_TAXONOMY: dict[str, Any] | None = None
 
+TOPIC_NAMES = {
+    "inflation",
+    "rates",
+    "labor",
+    "supply_chain",
+    "energy",
+    "regulation",
+    "cybersecurity",
+    "financing",
+    "fx",
+    "climate",
+    "demand",
+    "competition",
+    "technology",
+    "litigation",
+    "tax",
+    "trade",
+}
+
 
 def bootstrap() -> None:
     root = load_settings().root
@@ -781,6 +800,256 @@ def _build_monthly_panel(root: Path) -> int:
     return int(len(panel))
 
 
+def _topic_columns(frame: pd.DataFrame) -> list[str]:
+    return [col for col in frame.columns if col in TOPIC_NAMES]
+
+
+def _rank_ic_table(panel: pd.DataFrame, topic_cols: list[str], out_dir: Path) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    for date, group in panel.dropna(subset=["ret_fwd_1m"]).groupby("date"):
+        for topic in topic_cols:
+            g = group[[topic, "ret_fwd_1m"]].replace([np.inf, -np.inf], np.nan).dropna()
+            if len(g) < 50 or g[topic].nunique() < 5:
+                continue
+            rows.append(
+                {
+                    "date": date,
+                    "topic": topic,
+                    "rank_ic": g[topic].rank().corr(g["ret_fwd_1m"].rank()),
+                    "n": int(len(g)),
+                }
+            )
+    table = pd.DataFrame(rows)
+    if not table.empty:
+        table.to_csv(out_dir / "rank_ic_by_topic_month.csv", index=False)
+        summary = (
+            table.groupby("topic")["rank_ic"]
+            .agg(["mean", "std", "count"])
+            .reset_index()
+            .rename(columns={"count": "months"})
+        )
+        denom = (summary["std"] / np.sqrt(summary["months"])).replace(0, np.nan)
+        summary["t_stat_naive"] = summary["mean"] / denom
+        summary.to_csv(out_dir / "rank_ic_summary.csv", index=False)
+        return {"rank_ic_rows": int(len(table)), "rank_ic_topics": int(summary["topic"].nunique())}
+    return {"rank_ic_rows": 0, "rank_ic_topics": 0}
+
+
+def _decile_spread_table(
+    panel: pd.DataFrame,
+    topic_cols: list[str],
+    out_dir: Path,
+    fig_dir: Path,
+    public_fig_dir: Path,
+) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    memberships: list[pd.DataFrame] = []
+    for date, group in panel.dropna(subset=["ret_fwd_1m"]).groupby("date"):
+        for topic in topic_cols:
+            g = group[["permno", topic, "ret_fwd_1m"]].replace([np.inf, -np.inf], np.nan).dropna()
+            if len(g) < 100 or g[topic].nunique() < 10:
+                continue
+            try:
+                bucket = pd.qcut(g[topic], 10, labels=False, duplicates="drop")
+            except ValueError:
+                continue
+            tmp = g.assign(bucket=bucket)
+            high = tmp.loc[tmp["bucket"] == tmp["bucket"].max(), "ret_fwd_1m"].mean()
+            low = tmp.loc[tmp["bucket"] == tmp["bucket"].min(), "ret_fwd_1m"].mean()
+            rows.append({"date": date, "topic": topic, "high_minus_low": high - low})
+            memberships.append(tmp.assign(date=date)[["date", "permno", "topic", "bucket"]])
+    spreads = pd.DataFrame(rows).sort_values(["topic", "date"]) if rows else pd.DataFrame()
+    if spreads.empty:
+        return {"decile_spread_rows": 0, "decile_spread_topics": 0}
+    spreads.to_csv(out_dir / "topic_decile_spreads.csv", index=False)
+    summary = (
+        spreads.groupby("topic")["high_minus_low"]
+        .agg(["mean", "std", "count"])
+        .reset_index()
+        .rename(columns={"count": "months"})
+    )
+    safe_std = summary["std"].replace(0, np.nan)
+    summary["gross_sharpe_ann"] = summary["mean"] / safe_std * np.sqrt(12)
+    summary["t_stat_naive"] = summary["mean"] / (safe_std / np.sqrt(summary["months"]))
+    if memberships:
+        member = pd.concat(memberships, ignore_index=True).sort_values(["topic", "permno", "date"])
+        member["prev_bucket"] = member.groupby(["topic", "permno"])["bucket"].shift(1)
+        turnover = member.dropna(subset=["prev_bucket"]).assign(changed=lambda x: x["bucket"] != x["prev_bucket"])
+        if not turnover.empty:
+            turn = turnover.groupby("topic")["changed"].mean().rename("bucket_turnover").reset_index()
+            summary = summary.merge(turn, on="topic", how="left")
+    summary.to_csv(out_dir / "topic_decile_spread_summary.csv", index=False)
+    lead = str(summary.sort_values("months", ascending=False).iloc[0]["topic"])
+    lead_path = spreads[spreads["topic"] == lead].copy()
+    if not lead_path.empty:
+        lead_path["cum"] = (1 + lead_path["high_minus_low"].fillna(0)).cumprod() - 1
+        fig, ax = plt.subplots(figsize=(10, 5))
+        ax.plot(lead_path["date"], lead_path["cum"], color="#8f3f2f")
+        ax.set_title(f"{lead.title()} Exposure Decile Spread")
+        ax.set_ylabel("Cumulative return")
+        ax.grid(alpha=0.25)
+        fig.tight_layout()
+        for dest in [fig_dir / f"{lead}_decile_spread.png", public_fig_dir / f"{lead}_decile_spread.png"]:
+            fig.savefig(dest, dpi=180)
+        plt.close(fig)
+    return {
+        "decile_spread_rows": int(len(spreads)),
+        "decile_spread_topics": int(summary["topic"].nunique()),
+    }
+
+
+def _shock_topic(series_id: str) -> str | None:
+    sid = series_id.upper()
+    if any(key in sid for key in ["CPI", "PCE"]):
+        return "inflation"
+    if any(key in sid for key in ["FEDFUNDS", "DGS", "T10Y", "BAA"]):
+        return "rates"
+    if any(key in sid for key in ["UNRATE", "PAYEMS", "CES", "LNS"]):
+        return "labor"
+    if any(key in sid for key in ["OIL", "GAS", "EIA", "ENERGY"]):
+        return "energy"
+    if any(key in sid for key in ["NFCI", "CREDIT"]):
+        return "financing"
+    return None
+
+
+def _future_compound_return(panel: pd.DataFrame, months: int) -> pd.Series:
+    work = panel[[col for col in ["permno", "date", "ret_adj"] if col in panel.columns]].copy()
+    work["_orig_pos"] = np.arange(len(work))
+    if "date" in work.columns:
+        work["_sort_date"] = pd.to_datetime(work["date"], errors="coerce")
+        sort_cols = ["permno", "_sort_date", "_orig_pos"]
+    else:
+        sort_cols = ["permno", "_orig_pos"]
+    work["ret_adj"] = pd.to_numeric(work["ret_adj"], errors="coerce")
+    work = work.sort_values(sort_cols)
+    if months <= 1:
+        work["_future_ret"] = work.groupby("permno", sort=False)["ret_adj"].shift(-1)
+    else:
+        work["_future_ret"] = work.groupby("permno", sort=False)["ret_adj"].transform(
+            lambda x: (1 + x.shift(-1))
+            .rolling(months, min_periods=months)
+            .apply(np.prod, raw=True)
+            .shift(-(months - 1))
+            - 1
+        )
+    result = work.sort_values("_orig_pos")["_future_ret"]
+    result.index = panel.index
+    return result
+
+
+def _event_month_response(root: Path, panel: pd.DataFrame, topic_cols: list[str], out_dir: Path) -> dict[str, Any]:
+    shocks_path = root / "data" / "macro" / "macro_shocks.parquet"
+    if not shocks_path.exists():
+        return {"event_response_rows": 0}
+    shocks = pd.read_parquet(shocks_path)
+    if shocks.empty or not {"series_id", "date", "shock_z36"}.issubset(shocks.columns):
+        return {"event_response_rows": 0}
+    shocks = shocks.copy()
+    shocks["topic"] = shocks["series_id"].astype(str).map(_shock_topic)
+    shocks["date"] = pd.to_datetime(shocks["date"], errors="coerce")
+    shocks["shock_z36"] = pd.to_numeric(shocks["shock_z36"], errors="coerce")
+    shocks = shocks.dropna(subset=["topic", "date", "shock_z36"])
+    shocks = shocks[shocks["topic"].isin(topic_cols) & (shocks["shock_z36"].abs() >= 1.5)]
+    if shocks.empty:
+        return {"event_response_rows": 0}
+    shocks["month"] = shocks["date"].dt.to_period("M")
+    event_months = (
+        shocks.groupby(["topic", "month"])["shock_z36"]
+        .mean()
+        .reset_index()
+        .sort_values(["topic", "month"])
+    )
+    work = panel.copy()
+    work["month"] = pd.to_datetime(work["date"], errors="coerce").dt.to_period("M")
+    rows: list[dict[str, Any]] = []
+    for horizon in [1, 3]:
+        y_col = f"ret_fwd_{horizon}m"
+        work[y_col] = _future_compound_return(work, horizon)
+        for row in event_months.itertuples(index=False):
+            topic = str(row.topic)
+            g = work.loc[work["month"] == row.month, ["permno", topic, y_col]].dropna()
+            if len(g) < 100 or g[topic].nunique() < 5:
+                continue
+            try:
+                buckets = pd.qcut(g[topic], 5, labels=False, duplicates="drop")
+            except ValueError:
+                continue
+            tmp = g.assign(bucket=buckets)
+            high = tmp.loc[tmp["bucket"] == tmp["bucket"].max(), y_col].mean()
+            low = tmp.loc[tmp["bucket"] == tmp["bucket"].min(), y_col].mean()
+            rows.append(
+                {
+                    "topic": topic,
+                    "event_month": str(row.month),
+                    "horizon_months": horizon,
+                    "shock_z36": float(row.shock_z36),
+                    "high_minus_low": float(high - low),
+                    "n": int(len(g)),
+                }
+            )
+    events = pd.DataFrame(rows)
+    if events.empty:
+        return {"event_response_rows": 0}
+    events.to_csv(out_dir / "event_month_local_projection_proxy.csv", index=False)
+    summary = (
+        events.groupby(["topic", "horizon_months"])["high_minus_low"]
+        .agg(["mean", "std", "count"])
+        .reset_index()
+        .rename(columns={"count": "events"})
+    )
+    denom = (summary["std"] / np.sqrt(summary["events"])).replace(0, np.nan)
+    summary["t_stat_naive"] = summary["mean"] / denom
+    summary.to_csv(out_dir / "event_month_response_summary.csv", index=False)
+    return {
+        "event_response_rows": int(len(events)),
+        "event_response_topics": int(events["topic"].nunique()),
+    }
+
+
+def _robustness_summary(panel: pd.DataFrame, topic_cols: list[str], out_dir: Path) -> dict[str, Any]:
+    if not topic_cols:
+        return {"robustness_specs": 0}
+    specs = {"all": panel}
+    if "form" in panel.columns:
+        specs["10k_only"] = panel[panel["form"].astype(str).str.contains("10-K", na=False)]
+    if "market_equity" in panel.columns:
+        cutoff = panel["market_equity"].quantile(0.2)
+        specs["exclude_bottom_size_quintile"] = panel[panel["market_equity"] > cutoff]
+    specs["exclude_2008_2009"] = panel[~pd.to_datetime(panel["date"], errors="coerce").dt.year.isin([2008, 2009])]
+    specs["exclude_2020_2021"] = panel[~pd.to_datetime(panel["date"], errors="coerce").dt.year.isin([2020, 2021])]
+    rows = []
+    for name, frame in specs.items():
+        for topic in topic_cols:
+            spreads = []
+            for _, group in frame.dropna(subset=[topic, "ret_fwd_1m"]).groupby("date"):
+                if len(group) < 50 or group[topic].nunique() < 5:
+                    continue
+                try:
+                    bucket = pd.qcut(group[topic], 5, labels=False, duplicates="drop")
+                except ValueError:
+                    continue
+                tmp = group.assign(bucket=bucket)
+                spreads.append(
+                    tmp.loc[tmp["bucket"] == tmp["bucket"].max(), "ret_fwd_1m"].mean()
+                    - tmp.loc[tmp["bucket"] == tmp["bucket"].min(), "ret_fwd_1m"].mean()
+                )
+            s = pd.Series(spreads, dtype="float64")
+            denom = s.std() / np.sqrt(s.count()) if s.count() > 1 else np.nan
+            rows.append(
+                {
+                    "spec": name,
+                    "topic": topic,
+                    "months": int(s.count()),
+                    "mean_spread": float(s.mean()) if not s.empty else None,
+                    "t_stat_naive": float(s.mean() / denom) if denom and not np.isnan(denom) else None,
+                }
+            )
+    table = pd.DataFrame(rows)
+    table.to_csv(out_dir / "robustness_summary.csv", index=False)
+    return {"robustness_specs": int(len(table)), "robustness_topics": int(table["topic"].nunique())}
+
+
 def _econometrics_and_figures(root: Path) -> dict[str, Any]:
     panel_path = root / "data" / "panel" / "monthly_panel.parquet"
     if not panel_path.exists():
@@ -788,29 +1057,7 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
     panel = pd.read_parquet(panel_path)
     if panel.empty:
         return {}
-    topic_cols = [
-        col
-        for col in panel.columns
-        if col
-        in {
-            "inflation",
-            "rates",
-            "labor",
-            "supply_chain",
-            "energy",
-            "regulation",
-            "cybersecurity",
-            "financing",
-            "fx",
-            "climate",
-            "demand",
-            "competition",
-            "technology",
-            "litigation",
-            "tax",
-            "trade",
-        }
-    ]
+    topic_cols = _topic_columns(panel)
     if not topic_cols or "ret_fwd_1m" not in panel.columns:
         return {}
     panel["date"] = pd.to_datetime(panel["date"], errors="coerce")
@@ -888,6 +1135,10 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
         plt.close(fig)
 
     metrics: dict[str, Any] = {"regression_months": int(len(regs)), "topic_columns": topic_cols}
+    metrics.update(_rank_ic_table(panel, topic_cols, out_dir))
+    metrics.update(_decile_spread_table(panel, topic_cols, out_dir, fig_dir, public_fig_dir))
+    metrics.update(_event_month_response(root, panel, topic_cols, out_dir))
+    metrics.update(_robustness_summary(panel, topic_cols, out_dir))
     try:
         from sklearn.linear_model import ElasticNetCV
         from sklearn.metrics import r2_score
@@ -918,6 +1169,44 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
             metrics["elastic_net_rows"] = int(len(model_frame))
     except Exception as exc:
         metrics["elastic_net_error"] = type(exc).__name__
+
+    try:
+        from lightgbm import LGBMRegressor
+        from sklearn.metrics import r2_score
+
+        lgb_frame = (
+            panel[["date", "ret_fwd_1m", *xcols]]
+            .replace([np.inf, -np.inf], np.nan)
+            .dropna()
+            .sort_values("date")
+        )
+        if len(lgb_frame) > 500:
+            if len(lgb_frame) > 750_000:
+                lgb_frame = lgb_frame.sample(750_000, random_state=1378).sort_values("date")
+            split = int(len(lgb_frame) * 0.8)
+            train = lgb_frame.iloc[:split]
+            test = lgb_frame.iloc[split:]
+            lgbm = LGBMRegressor(
+                objective="regression",
+                n_estimators=300,
+                learning_rate=0.03,
+                num_leaves=31,
+                subsample=0.8,
+                colsample_bytree=0.8,
+                random_state=1378,
+                n_jobs=4,
+                verbosity=-1,
+            )
+            lgbm.fit(train[xcols], train["ret_fwd_1m"])
+            pred = lgbm.predict(test[xcols])
+            metrics["lightgbm_oos_r2"] = float(r2_score(test["ret_fwd_1m"], pred))
+            metrics["lightgbm_rows"] = int(len(lgb_frame))
+            importance = pd.DataFrame(
+                {"feature": xcols, "importance": lgbm.feature_importances_.astype(float)}
+            ).sort_values("importance", ascending=False)
+            importance.to_csv(out_dir / "lightgbm_feature_importance.csv", index=False)
+    except Exception as exc:
+        metrics["lightgbm_error"] = type(exc).__name__
 
     try:
         import torch

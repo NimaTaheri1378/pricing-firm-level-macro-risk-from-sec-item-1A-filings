@@ -9,6 +9,9 @@ The first implementation uses a transparent seed-taxonomy scorer. Embedding-base
 extensions are isolated behind the same topic-score interface so they can be added
 without changing downstream panel or econometric code.
 
-Baseline tests include cross-sectional return regressions, exposure-sorted returns,
-sparse predictive models with temporal train/test discipline, and a CUDA-backed
-PyTorch MLP that uses the Amarel GPUs during the scaled modeling stage.
+Baseline tests include cross-sectional return regressions, rank information
+coefficients, exposure-sorted portfolio spreads, event-month response tables for
+large macro shocks, crisis-period and size-sample robustness slices, sparse
+predictive models with temporal train/test discipline, an optional LightGBM
+challenger, and a CUDA-backed PyTorch MLP that uses the Amarel GPUs during the
+scaled modeling stage.

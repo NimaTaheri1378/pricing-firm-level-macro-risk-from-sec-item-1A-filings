@@ -6,8 +6,11 @@ from sec_risk_pricing.manifest import read_json
 from sec_risk_pricing.pipeline import (
     _build_monthly_panel,
     _effective_date_from_record,
+    _event_month_response,
+    _future_compound_return,
     _parquet_tree,
     _score_topic_record,
+    _shock_topic,
     _to_naive_date,
     _topic_exposure_build,
 )
@@ -160,3 +163,54 @@ def test_monthly_panel_uses_effective_dates_and_point_in_time_names(tmp_path: Pa
     assert feb["inflation"] == 0.5
     manifest = read_json(tmp_path / "manifests" / "panel" / "monthly_panel.json")
     assert manifest["rows"] == 2
+
+
+def test_future_compound_return_sorts_by_firm_date_before_horizon():
+    panel = pd.DataFrame(
+        [
+            {"permno": 1, "date": "2020-03-31", "ret_adj": 0.30},
+            {"permno": 1, "date": "2020-01-31", "ret_adj": 0.10},
+            {"permno": 1, "date": "2020-02-29", "ret_adj": 0.20},
+            {"permno": 2, "date": "2020-01-31", "ret_adj": 0.05},
+            {"permno": 2, "date": "2020-02-29", "ret_adj": 0.06},
+        ]
+    )
+
+    one_month = _future_compound_return(panel, 1)
+    two_month = _future_compound_return(panel, 2)
+
+    assert pd.isna(one_month.iloc[0])
+    assert one_month.iloc[1] == 0.20
+    assert one_month.iloc[2] == 0.30
+    assert one_month.iloc[3] == 0.06
+    assert pd.isna(two_month.iloc[0])
+    assert round(two_month.iloc[1], 6) == 0.56
+    assert pd.isna(two_month.iloc[2])
+
+
+def test_event_month_response_writes_topic_event_tables(tmp_path: Path):
+    macro_path = tmp_path / "data" / "macro" / "macro_shocks.parquet"
+    macro_path.parent.mkdir(parents=True)
+    pd.DataFrame(
+        [{"series_id": "FEDFUNDS", "date": "2020-01-15", "shock_z36": 2.0}]
+    ).to_parquet(macro_path, index=False)
+    rows = []
+    for permno in range(10000, 10250):
+        exposure = (permno - 10000) / 249
+        for date, ret in [
+            ("2020-01-31", 0.0),
+            ("2020-02-29", exposure * 0.01),
+            ("2020-03-31", 0.0),
+            ("2020-04-30", 0.0),
+        ]:
+            rows.append({"permno": permno, "date": date, "ret_adj": ret, "rates": exposure})
+    panel = pd.DataFrame(rows)
+    out_dir = tmp_path / "artifacts" / "tables"
+    out_dir.mkdir(parents=True)
+
+    metrics = _event_month_response(tmp_path, panel, ["rates"], out_dir)
+
+    assert _shock_topic("FEDFUNDS") == "rates"
+    assert metrics["event_response_rows"] >= 1
+    assert (out_dir / "event_month_local_projection_proxy.csv").exists()
+    assert (out_dir / "event_month_response_summary.csv").exists()
