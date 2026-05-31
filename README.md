@@ -37,9 +37,12 @@ The baseline project uses WRDS, SEC EDGAR, FRED/ALFRED, BLS, BEA, and EIA. Real 
 and the SEC contact string must never be committed. Copy `.env.example` to `.env` locally
 or on Amarel and fill values there.
 
-The scaled run writes bounded macro pulls for FRED, BLS, BEA, and EIA plus a simple
-monthly macro-shock table under ignored `data/macro/` and `manifests/macro/`.
-SEC archive pulls are rate-limited and resumable by filing year.
+The scaled run writes bounded macro pulls for FRED, ALFRED vintages, BLS, BEA, and
+EIA plus a monthly macro-shock table under ignored `data/macro/` and
+`manifests/macro/`. When ALFRED vintages are available, the shock builder uses
+the latest observation available at each vintage date for FRED-backed series, so
+event timing is based on real-time macro information rather than later revised
+histories. SEC archive pulls are rate-limited and resumable by filing year.
 
 ## Modeling
 

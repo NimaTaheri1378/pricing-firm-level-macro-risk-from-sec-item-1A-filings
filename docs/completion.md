@@ -24,7 +24,7 @@ public-safety checks. A partial run or one completed stage is not completion.
 | SEC 10-K/10-Q metadata, 2006-2025 | `manifests/sec/submissions_metadata.json` | Implemented |
 | SEC Item 1A archive extraction, all years | `manifests/sec/item1a/<year>.json` for every year | Running |
 | Topic exposure matrix | `manifests/features/topic_scores/<year>.json` | Pending full Item 1A completion |
-| Macro series and shocks from FRED/BLS/BEA/EIA | `manifests/macro/*.json` | Implemented for current run, verify after full run |
+| Macro series and shocks from FRED/ALFRED/BLS/BEA/EIA | `manifests/macro/*.json`, including `alfred_observations.json` | Implemented; verify ALFRED manifest after full run |
 | Benchmark Fama-French factors | `manifests/factors/french_factors_monthly.json`, panel `factor_columns` | Pending full run factor pull |
 | Point-in-time monthly panel | `manifests/panel/monthly_panel.json` | Pending topic exposures |
 | Sparse daily CRSP event-window panel | `manifests/wrds/crsp_daily_events.json`, `manifests/panel/daily_event_panel.json` | Pending macro shocks and topic exposures |

@@ -23,4 +23,6 @@ event-month response tables for large macro shocks, sparse daily event-window
 panels around the largest macro shocks, crisis-period and size-sample robustness
 slices, sparse predictive models with temporal train/test discipline, an optional
 LightGBM challenger, and a CUDA-backed PyTorch MLP that uses the Amarel GPUs
-during the scaled modeling stage.
+during the scaled modeling stage. FRED-backed macro shocks are built from ALFRED
+vintages when available, using the latest observation available at each vintage
+date rather than later revised histories.

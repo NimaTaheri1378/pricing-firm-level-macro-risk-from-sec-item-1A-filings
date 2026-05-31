@@ -229,6 +229,127 @@ def fetch_fred_series(series: list[str], start: str, end: str, out_path: Path, m
     return int(len(data))
 
 
+def fetch_alfred_series_vintages(
+    series: list[str],
+    start: str,
+    end: str,
+    out_path: Path,
+    manifest_path: Path,
+) -> int:
+    load_dotenv()
+    key = os.environ.get("FRED_API_KEY")
+    if not key:
+        raise RuntimeError("FRED_API_KEY is required for ALFRED pulls")
+    existing = read_json(manifest_path)
+    if (
+        existing.get("status") == "success"
+        and existing.get("series") == series
+        and existing.get("realtime_start") == start
+        and existing.get("realtime_end") == end
+        and out_path.exists()
+    ):
+        return int(existing.get("rows", 0))
+
+    cache_dir = out_path.parent / "alfred_series"
+    manifest_dir = manifest_path.parent / "alfred_series"
+    frames: list[pd.DataFrame] = []
+    failed_series: list[str] = []
+    for sid in series:
+        part_name = f"{_safe_series_id(sid)}.parquet"
+        part_path = cache_dir / part_name
+        part_manifest = manifest_dir / f"{_safe_series_id(sid)}.json"
+        part_status = read_json(part_manifest)
+        if (
+            part_status.get("status") == "success"
+            and part_status.get("realtime_start") == start
+            and part_status.get("realtime_end") == end
+            and part_path.exists()
+        ):
+            try:
+                frames.append(pd.read_parquet(part_path))
+                continue
+            except Exception:
+                pass
+        try:
+            chunks: list[pd.DataFrame] = []
+            offset = 0
+            limit = 100_000
+            while True:
+                payload = _get_json(
+                    "https://api.stlouisfed.org/fred/series/observations",
+                    params={
+                        "series_id": sid,
+                        "api_key": key,
+                        "file_type": "json",
+                        "observation_start": start,
+                        "observation_end": end,
+                        "realtime_start": start,
+                        "realtime_end": end,
+                        "limit": limit,
+                        "offset": offset,
+                        "sort_order": "asc",
+                    },
+                    retries=6,
+                )
+                observations = payload.get("observations", [])
+                if observations:
+                    chunk = pd.DataFrame(observations)
+                    chunk["series_id"] = sid
+                    chunks.append(chunk)
+                total = int(payload.get("count", offset + len(observations)) or 0)
+                offset += len(observations)
+                if not observations or offset >= total:
+                    break
+                time.sleep(0.25)
+            frame = pd.concat(chunks, ignore_index=True) if chunks else pd.DataFrame()
+        except Exception as exc:
+            failed_series.append(sid)
+            write_manifest(
+                part_manifest,
+                "failed",
+                series_id=sid,
+                realtime_start=start,
+                realtime_end=end,
+                error_type=type(exc).__name__,
+                error=str(exc)[:200],
+            )
+            time.sleep(1.0)
+            continue
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp = part_path.with_suffix(part_path.suffix + ".tmp")
+        frame.to_parquet(tmp, index=False)
+        os.replace(tmp, part_path)
+        write_manifest(
+            part_manifest,
+            "success",
+            rows=int(len(frame)),
+            series_id=sid,
+            realtime_start=start,
+            realtime_end=end,
+            output=str(part_path),
+        )
+        frames.append(frame)
+        time.sleep(0.5)
+    data = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+    data.to_parquet(tmp, index=False)
+    os.replace(tmp, out_path)
+    status = "success" if not failed_series else ("partial" if not data.empty else "failed")
+    write_manifest(
+        manifest_path,
+        status,
+        rows=int(len(data)),
+        series=series,
+        failed_series=failed_series,
+        realtime_start=start,
+        realtime_end=end,
+        output=str(out_path),
+        source="alfred_realtime_observations",
+    )
+    return int(len(data))
+
+
 def fetch_bls_series(
     series: list[str],
     start_year: int,
@@ -364,8 +485,36 @@ def fetch_eia_retail_energy_price(start: str, end: str, out_path: Path, manifest
     return int(len(data))
 
 
+def _latest_alfred_realtime_values(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty or not {"series_id", "date", "value", "realtime_start"}.issubset(
+        frame.columns
+    ):
+        return pd.DataFrame()
+    data = frame.copy()
+    data = data.rename(columns={"date": "observation_date", "realtime_start": "date"})
+    data["date"] = pd.to_datetime(data["date"], errors="coerce")
+    data["observation_date"] = pd.to_datetime(data["observation_date"], errors="coerce")
+    data["value"] = pd.to_numeric(data["value"].replace(".", np.nan), errors="coerce")
+    data = data.dropna(subset=["series_id", "date", "observation_date", "value"])
+    data = data[data["observation_date"] <= data["date"]]
+    if data.empty:
+        return pd.DataFrame()
+    data = data.sort_values(["series_id", "date", "observation_date"])
+    data = data.groupby(["series_id", "date"], as_index=False).tail(1)
+    data["source"] = "alfred"
+    return data[["series_id", "date", "value", "source", "observation_date"]]
+
+
 def build_macro_shocks(root: Path, manifest_path: Path) -> int:
     frames: list[pd.DataFrame] = []
+    alfred_series: set[str] = set()
+    alfred_path = root / "data" / "macro" / "alfred_observations.parquet"
+    if alfred_path.exists():
+        alfred = pd.read_parquet(alfred_path)
+        realtime = _latest_alfred_realtime_values(alfred)
+        if not realtime.empty:
+            alfred_series = set(realtime["series_id"].astype(str).unique())
+            frames.append(realtime)
     for path, source in [
         (root / "data" / "macro" / "fred_observations.parquet", "fred"),
         (root / "data" / "macro" / "bls_observations.parquet", "bls"),
@@ -383,6 +532,10 @@ def build_macro_shocks(root: Path, manifest_path: Path) -> int:
         frame = frame[["series_id", date_col, "value"]].copy()
         frame = frame.rename(columns={date_col: "date"})
         frame["source"] = source
+        if source == "fred" and alfred_series:
+            frame = frame[~frame["series_id"].astype(str).isin(alfred_series)]
+            if frame.empty:
+                continue
         frames.append(frame)
     if not frames:
         data = pd.DataFrame()

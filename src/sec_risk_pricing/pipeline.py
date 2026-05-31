@@ -23,6 +23,7 @@ from .log import setup_logging
 from .macro_data import (
     api_smoke,
     build_macro_shocks,
+    fetch_alfred_series_vintages,
     fetch_bea_nipa_gdp,
     fetch_bls_series,
     fetch_eia_retail_energy_price,
@@ -2266,6 +2267,21 @@ def full(run_id: str) -> dict[str, Any]:
         write_manifest(fred_manifest, "failed", error_type=type(exc).__name__, error=str(exc)[:240])
         summary["fred_rows"] = 0
         summary["fred_error"] = type(exc).__name__
+    logger.info("pull_alfred_vintages n=%s", len(macro_series))
+    alfred_manifest = settings.root / "manifests" / "macro" / "alfred_observations.json"
+    try:
+        summary["alfred_rows"] = fetch_alfred_series_vintages(
+            macro_series,
+            settings.sample_start,
+            settings.sample_end,
+            settings.root / "data" / "macro" / "alfred_observations.parquet",
+            alfred_manifest,
+        )
+    except Exception as exc:
+        logger.warning("pull_alfred_vintages_failed type=%s", type(exc).__name__)
+        write_manifest(alfred_manifest, "failed", error_type=type(exc).__name__, error=str(exc)[:240])
+        summary["alfred_rows"] = 0
+        summary["alfred_error"] = type(exc).__name__
     bls_series = sorted(
         {
             sid
