@@ -307,16 +307,23 @@ def _sec_metadata_pull(
     if out_path.with_suffix(".partial.parquet").exists():
         try:
             existing_frame = pd.read_parquet(out_path.with_suffix(".partial.parquet"))
-            existing_mode = read_json(manifest_path.with_suffix(".progress.json")).get(
-                "include_historical"
-            )
+            progress = read_json(manifest_path.with_suffix(".progress.json"))
+            existing_mode = progress.get("include_historical")
             if existing_mode == include_historical:
                 rows.extend(existing_frame.to_dict("records"))
         except Exception:
             rows = []
     processed = {str(row.get("cik", "")).zfill(10) for row in rows if row.get("cik")}
+    progress = read_json(manifest_path.with_suffix(".progress.json"))
+    resume_index = (
+        int(progress.get("ciks_processed", 0))
+        if progress.get("include_historical") == include_historical
+        else 0
+    )
     consecutive_failures = 0
     for idx, cik in enumerate(ciks, 1):
+        if idx <= resume_index:
+            continue
         cik = str(cik).zfill(10)
         if cik in processed:
             continue
