@@ -27,4 +27,6 @@ slices, sparse predictive models with temporal train/test discipline, an optiona
 LightGBM challenger, and a CUDA-backed PyTorch MLP that uses the Amarel GPUs
 during the scaled modeling stage. FRED-backed macro shocks are built from ALFRED
 vintages when available, using the latest observation available at each vintage
-date rather than later revised histories.
+date rather than later revised histories. The monthly panel carries both
+one-month and three-month forward return horizons, plus CRSP-derived momentum,
+turnover, and illiquidity controls when the needed fields are available.

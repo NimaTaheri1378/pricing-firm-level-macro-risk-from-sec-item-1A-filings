@@ -181,9 +181,33 @@ def test_monthly_panel_uses_effective_dates_and_point_in_time_names(tmp_path: Pa
     crsp_path.parent.mkdir(parents=True)
     pd.DataFrame(
         [
-            {"permno": 10001, "date": "2020-01-31", "ret": 0.01, "dlret": 0.0, "prc": 10.0, "shrout": 100.0},
-            {"permno": 10001, "date": "2020-02-29", "ret": 0.02, "dlret": 0.0, "prc": 11.0, "shrout": 100.0},
-            {"permno": 10002, "date": "2020-02-29", "ret": 0.03, "dlret": 0.0, "prc": 12.0, "shrout": 100.0},
+            {
+                "permno": 10001,
+                "date": "2020-01-31",
+                "ret": 0.01,
+                "dlret": 0.0,
+                "prc": 10.0,
+                "shrout": 100.0,
+                "vol": 1000.0,
+            },
+            {
+                "permno": 10001,
+                "date": "2020-02-29",
+                "ret": 0.02,
+                "dlret": 0.0,
+                "prc": 11.0,
+                "shrout": 100.0,
+                "vol": 1100.0,
+            },
+            {
+                "permno": 10002,
+                "date": "2020-02-29",
+                "ret": 0.03,
+                "dlret": 0.0,
+                "prc": 12.0,
+                "shrout": 100.0,
+                "vol": 1200.0,
+            },
         ]
     ).to_parquet(crsp_path, index=False)
 
@@ -284,9 +308,13 @@ def test_monthly_panel_uses_effective_dates_and_point_in_time_names(tmp_path: Pa
     assert round(feb["book_to_market"], 6) == round(55.0 / (1100.0 / 1000.0), 6)
     assert round(jan["ret_excess"], 6) == 0.009
     assert round(jan["ret_fwd_excess_1m"], 6) == 0.018
+    assert pd.isna(jan["ret_fwd_3m"])
+    assert round(jan["turnover"], 6) == 10.0
     manifest = read_json(tmp_path / "manifests" / "panel" / "monthly_panel.json")
     assert manifest["rows"] == 2
     assert "profitability" in manifest["accounting_controls"]
+    assert "turnover" in manifest["accounting_controls"]
+    assert "ret_fwd_3m" in manifest["return_horizons"]
     assert manifest["factor_columns"] == ["hml", "mkt_rf", "rf", "smb"]
 
 

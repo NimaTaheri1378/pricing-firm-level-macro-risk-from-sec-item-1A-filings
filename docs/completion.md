@@ -28,7 +28,7 @@ public-safety checks. A partial run or one completed stage is not completion.
 | Benchmark Fama-French factors | `manifests/factors/french_factors_monthly.json`, panel `factor_columns` | Pending full run factor pull |
 | Point-in-time monthly panel | `manifests/panel/monthly_panel.json` | Pending topic exposures |
 | Sparse daily CRSP event-window panel | `manifests/wrds/crsp_daily_events.json`, `manifests/panel/daily_event_panel.json` | Pending macro shocks and topic exposures |
-| Lagged Compustat controls and exposure-change variables | Panel manifest fields `accounting_controls` and `exposure_change_columns` | Pending panel |
+| Lagged Compustat controls, CRSP controls, exposure changes, and 1M/3M horizons | Panel manifest fields `accounting_controls`, `exposure_change_columns`, and `return_horizons` | Pending panel |
 | Sample and topic-validation tables | `artifacts/tables/sample_counts_by_year.csv`, `topic_validation_summary.csv`, `topic_exposure_by_year.csv` | Pending panel |
 | Econometric tables and exposure-sorted figures | `manifests/results/econometrics_figures.json`, `artifacts/tables/`, `docs/figures/` | Pending panel |
 | Factor-adjusted portfolio alphas | `artifacts/tables/<topic>_factor_adjusted_long_short.csv` | Pending panel |

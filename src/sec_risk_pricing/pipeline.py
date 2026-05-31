@@ -1172,6 +1172,13 @@ def _build_monthly_panel(root: Path) -> int:
         crsp["ret_adj"] = crsp["ret"]
     if {"prc", "shrout"}.issubset(crsp.columns):
         crsp["market_equity"] = crsp["prc"].abs() * crsp["shrout"]
+    if {"vol", "shrout"}.issubset(crsp.columns):
+        crsp["turnover"] = pd.to_numeric(crsp["vol"], errors="coerce") / crsp["shrout"].where(
+            crsp["shrout"] > 0
+        )
+    if {"ret_adj", "vol", "prc"}.issubset(crsp.columns):
+        dollar_volume = pd.to_numeric(crsp["vol"], errors="coerce") * crsp["prc"].abs()
+        crsp["amihud_illiq"] = crsp["ret_adj"].abs() / dollar_volume.where(dollar_volume > 0)
 
     factors = _read_monthly_factors(root)
     if not factors.empty:
@@ -1188,9 +1195,19 @@ def _build_monthly_panel(root: Path) -> int:
         direction="backward",
     )
     panel = panel.sort_values(["permno", "date"])
-    panel["ret_fwd_1m"] = panel.groupby("permno")["ret_adj"].shift(-1)
+    panel["ret_fwd_1m"] = _future_compound_return(panel, 1)
+    panel["ret_fwd_3m"] = _future_compound_return(panel, 3)
+    panel["momentum_12_2"] = panel.groupby("permno")["ret_adj"].transform(
+        lambda x: x.shift(2).rolling(11, min_periods=8).apply(
+            lambda values: float(np.prod(1 + values) - 1),
+            raw=True,
+        )
+    )
     if "ret_excess" in panel.columns:
         panel["ret_fwd_excess_1m"] = panel.groupby("permno")["ret_excess"].shift(-1)
+        panel["ret_fwd_excess_3m"] = panel.groupby("permno")["ret_excess"].transform(
+            lambda x: (1 + x.shift(-1)) * (1 + x.shift(-2)) * (1 + x.shift(-3)) - 1
+        )
     for topic in topic_cols:
         panel[f"d_{topic}"] = panel.groupby("permno")[topic].transform(
             lambda x: x.fillna(0).diff()
@@ -1221,7 +1238,21 @@ def _build_monthly_panel(root: Path) -> int:
         exposure_change_columns=[f"d_{topic}" for topic in topic_cols],
         accounting_controls=sorted(
             col
-            for col in ["book_to_market", "profitability", "investment", "leverage", "assets"]
+            for col in [
+                "book_to_market",
+                "profitability",
+                "investment",
+                "leverage",
+                "assets",
+                "momentum_12_2",
+                "turnover",
+                "amihud_illiq",
+            ]
+            if col in panel.columns
+        ),
+        return_horizons=sorted(
+            col
+            for col in ["ret_fwd_1m", "ret_fwd_3m", "ret_fwd_excess_1m", "ret_fwd_excess_3m"]
             if col in panel.columns
         ),
         factor_columns=sorted(
@@ -1241,6 +1272,7 @@ def _rank_ic_table(
     topic_cols: list[str],
     out_dir: Path,
     target_col: str = "ret_fwd_1m",
+    label: str = "",
 ) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     for date, group in panel.dropna(subset=[target_col]).groupby("date"):
@@ -1258,7 +1290,8 @@ def _rank_ic_table(
             )
     table = pd.DataFrame(rows)
     if not table.empty:
-        table.to_csv(out_dir / "rank_ic_by_topic_month.csv", index=False)
+        stem = f"{label}_" if label else ""
+        table.to_csv(out_dir / f"{stem}rank_ic_by_topic_month.csv", index=False)
         summary = (
             table.groupby("topic")["rank_ic"]
             .agg(["mean", "std", "count"])
@@ -1267,7 +1300,7 @@ def _rank_ic_table(
         )
         denom = (summary["std"] / np.sqrt(summary["months"])).replace(0, np.nan)
         summary["t_stat_naive"] = summary["mean"] / denom
-        summary.to_csv(out_dir / "rank_ic_summary.csv", index=False)
+        summary.to_csv(out_dir / f"{stem}rank_ic_summary.csv", index=False)
         return {"rank_ic_rows": int(len(table)), "rank_ic_topics": int(summary["topic"].nunique())}
     return {"rank_ic_rows": 0, "rank_ic_topics": 0}
 
@@ -1279,6 +1312,7 @@ def _decile_spread_table(
     fig_dir: Path,
     public_fig_dir: Path,
     target_col: str = "ret_fwd_1m",
+    label: str = "",
 ) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     memberships: list[pd.DataFrame] = []
@@ -1299,7 +1333,8 @@ def _decile_spread_table(
     spreads = pd.DataFrame(rows).sort_values(["topic", "date"]) if rows else pd.DataFrame()
     if spreads.empty:
         return {"decile_spread_rows": 0, "decile_spread_topics": 0}
-    spreads.to_csv(out_dir / "topic_decile_spreads.csv", index=False)
+    stem = f"{label}_" if label else ""
+    spreads.to_csv(out_dir / f"{stem}topic_decile_spreads.csv", index=False)
     summary = (
         spreads.groupby("topic")["high_minus_low"]
         .agg(["mean", "std", "count"])
@@ -1316,7 +1351,7 @@ def _decile_spread_table(
         if not turnover.empty:
             turn = turnover.groupby("topic")["changed"].mean().rename("bucket_turnover").reset_index()
             summary = summary.merge(turn, on="topic", how="left")
-    summary.to_csv(out_dir / "topic_decile_spread_summary.csv", index=False)
+    summary.to_csv(out_dir / f"{stem}topic_decile_spread_summary.csv", index=False)
     lead = str(summary.sort_values("months", ascending=False).iloc[0]["topic"])
     lead_path = spreads[spreads["topic"] == lead].copy()
     if not lead_path.empty:
@@ -1327,7 +1362,8 @@ def _decile_spread_table(
         ax.set_ylabel("Cumulative return")
         ax.grid(alpha=0.25)
         fig.tight_layout()
-        for dest in [fig_dir / f"{lead}_decile_spread.png", public_fig_dir / f"{lead}_decile_spread.png"]:
+        fig_name = f"{lead}_{stem}decile_spread.png"
+        for dest in [fig_dir / fig_name, public_fig_dir / fig_name]:
             fig.savefig(dest, dpi=180)
         plt.close(fig)
     return {
@@ -2072,7 +2108,16 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
     delta_cols = [f"d_{col}" for col in topic_cols[:8] if f"d_{col}" in panel.columns]
     control_cols = [
         col
-        for col in ["log_me", "book_to_market", "profitability", "investment", "leverage"]
+        for col in [
+            "log_me",
+            "book_to_market",
+            "profitability",
+            "investment",
+            "leverage",
+            "momentum_12_2",
+            "turnover",
+            "amihud_illiq",
+        ]
         if col in panel.columns
     ]
     xcols = topic_cols[:8] + delta_cols + control_cols
@@ -2148,10 +2193,45 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
         "regression_months": int(len(regs)),
         "topic_columns": topic_cols,
         "return_target": target_col,
+        "return_horizons": [
+            col
+            for col in ["ret_fwd_1m", "ret_fwd_3m", "ret_fwd_excess_1m", "ret_fwd_excess_3m"]
+            if col in panel.columns
+        ],
+        "control_columns": control_cols,
     }
     metrics.update(_sample_and_topic_validation_tables(panel, topic_cols, out_dir))
     metrics.update(_rank_ic_table(panel, topic_cols, out_dir, target_col))
     metrics.update(_decile_spread_table(panel, topic_cols, out_dir, fig_dir, public_fig_dir, target_col))
+    target_col_3m = (
+        "ret_fwd_excess_3m"
+        if "ret_fwd_excess_3m" in panel.columns and panel["ret_fwd_excess_3m"].notna().any()
+        else "ret_fwd_3m"
+    )
+    if target_col_3m in panel.columns and panel[target_col_3m].notna().any():
+        metrics["return_target_3m"] = target_col_3m
+        metrics.update(
+            {
+                f"ret3m_{key}": value
+                for key, value in _rank_ic_table(
+                    panel, topic_cols, out_dir, target_col_3m, label="ret3m"
+                ).items()
+            }
+        )
+        metrics.update(
+            {
+                f"ret3m_{key}": value
+                for key, value in _decile_spread_table(
+                    panel,
+                    topic_cols,
+                    out_dir,
+                    fig_dir,
+                    public_fig_dir,
+                    target_col_3m,
+                    label="ret3m",
+                ).items()
+            }
+        )
     metrics.update(_factor_adjusted_long_short(root, ls, out_dir, lead))
     metrics.update(_event_month_response(root, panel, topic_cols, out_dir))
     metrics.update(_daily_event_study_tables(root, out_dir, fig_dir, public_fig_dir))
