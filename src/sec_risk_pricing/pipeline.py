@@ -4,7 +4,7 @@ import os
 import subprocess
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +41,9 @@ from .sec_edgar import (
 )
 from .topics import score_topics
 from .wrds_access import connect_wrds, discover_schema, raw_sql_to_parquet, smoke_wrds
+
+
+_TOPIC_WORKER_TAXONOMY: dict[str, Any] | None = None
 
 
 def bootstrap() -> None:
@@ -97,6 +100,38 @@ def _read_parquet_tree(path: Path, columns: list[str] | None = None) -> pd.DataF
 def _to_naive_date(series: pd.Series) -> pd.Series:
     parsed = pd.to_datetime(series, errors="coerce", utc=True, format="mixed")
     return parsed.dt.tz_convert(None).dt.normalize()
+
+
+def _effective_date_from_record(record: dict[str, Any]) -> str | None:
+    accepted_at = pd.to_datetime(record.get("acceptance_datetime"), errors="coerce", utc=True)
+    if pd.notna(accepted_at):
+        return accepted_at.tz_convert(None).normalize().date().isoformat()
+    filing_date = pd.to_datetime(record.get("filing_date"), errors="coerce")
+    if pd.notna(filing_date):
+        return filing_date.date().isoformat()
+    return None
+
+
+def _topic_worker_init(taxonomy: dict[str, Any]) -> None:
+    global _TOPIC_WORKER_TAXONOMY
+    _TOPIC_WORKER_TAXONOMY = taxonomy
+
+
+def _score_topic_record(record: dict[str, Any], taxonomy: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    scores = score_topics(
+        record.get("item_1a_text") or "",
+        taxonomy or _TOPIC_WORKER_TAXONOMY or {},
+    )
+    if scores.empty:
+        return []
+    scores["cik"] = str(record.get("cik", "")).zfill(10)
+    scores["accession"] = record.get("accession")
+    scores["form"] = record.get("form")
+    scores["filing_date"] = record.get("filing_date")
+    scores["acceptance_datetime"] = record.get("acceptance_datetime")
+    scores["effective_date"] = _effective_date_from_record(record)
+    scores["item_1a_chars"] = record.get("item_1a_chars")
+    return scores.to_dict("records")
 
 
 def smoke(run_id: str) -> dict[str, Any]:
@@ -567,7 +602,7 @@ def _sec_item1a_pull(root: Path, delay_seconds: float, workers: int = 4) -> dict
     return rows_by_year
 
 
-def _topic_exposure_build(root: Path, taxonomy: dict[str, Any]) -> dict[str, int]:
+def _topic_exposure_build(root: Path, taxonomy: dict[str, Any], workers: int = 1) -> dict[str, int]:
     in_root = root / "data" / "sec" / "item1a"
     rows_by_year: dict[str, int] = {}
     for file in _parquet_tree(in_root):
@@ -582,33 +617,32 @@ def _topic_exposure_build(root: Path, taxonomy: dict[str, Any]) -> dict[str, int
             rows_by_year[year] = int(existing.get("rows", 0))
             continue
         filings = pd.read_parquet(file)
-        rows: list[pd.DataFrame] = []
-        for filing in filings.itertuples(index=False):
-            scores = score_topics(getattr(filing, "item_1a_text", "") or "", taxonomy)
-            if scores.empty:
-                continue
-            accepted_at = pd.to_datetime(
-                getattr(filing, "acceptance_datetime", None),
-                errors="coerce",
-                utc=True,
-            )
-            effective_date = (
-                accepted_at.tz_convert(None).normalize().date().isoformat()
-                if pd.notna(accepted_at)
-                else filing.filing_date
-            )
-            scores["cik"] = str(filing.cik).zfill(10)
-            scores["accession"] = filing.accession
-            scores["form"] = filing.form
-            scores["filing_date"] = filing.filing_date
-            scores["acceptance_datetime"] = filing.acceptance_datetime
-            scores["effective_date"] = effective_date
-            scores["item_1a_chars"] = filing.item_1a_chars
-            rows.append(scores)
-        frame = pd.concat(rows, ignore_index=True) if rows else pd.DataFrame()
+        records = filings.to_dict("records")
+        rows: list[dict[str, Any]] = []
+        worker_count = max(1, int(workers))
+        if worker_count == 1 or len(records) < 500:
+            for record in records:
+                rows.extend(_score_topic_record(record, taxonomy))
+        else:
+            with ProcessPoolExecutor(
+                max_workers=worker_count,
+                initializer=_topic_worker_init,
+                initargs=(taxonomy,),
+            ) as pool:
+                for result in pool.map(_score_topic_record, records, chunksize=50):
+                    rows.extend(result)
+        frame = pd.DataFrame(rows)
         out.parent.mkdir(parents=True, exist_ok=True)
         frame.to_parquet(out, index=False)
-        write_manifest(manifest, "success", year=int(year), rows=int(len(frame)), output=str(out))
+        write_manifest(
+            manifest,
+            "success",
+            year=int(year),
+            rows=int(len(frame)),
+            filings=int(len(filings)),
+            workers=int(worker_count),
+            output=str(out),
+        )
         rows_by_year[year] = int(len(frame))
     return rows_by_year
 
@@ -1100,7 +1134,11 @@ def full(run_id: str) -> dict[str, Any]:
     )
 
     logger.info("build_topic_exposures")
-    summary["topic_score_rows_by_year"] = _topic_exposure_build(settings.root, settings.taxonomy)
+    summary["topic_score_rows_by_year"] = _topic_exposure_build(
+        settings.root,
+        settings.taxonomy,
+        workers=int(settings.data["runtime"].get("topic_workers", 1)),
+    )
 
     macro_series = sorted(
         {
