@@ -143,6 +143,26 @@ def test_monthly_panel_uses_effective_dates_and_point_in_time_names(tmp_path: Pa
         ]
     ).to_parquet(ccm_path, index=False)
 
+    funda_path = tmp_path / "data" / "wrds" / "comp_funda" / "year=2019" / "part.parquet"
+    funda_path.parent.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {
+                "gvkey": "001234",
+                "datadate": "2019-06-30",
+                "at": 100.0,
+                "lt": 40.0,
+                "seq": 50.0,
+                "txditc": 5.0,
+                "pstkrv": 0.0,
+                "ib": 10.0,
+                "dltt": 20.0,
+                "dlc": 5.0,
+                "sic": "3570",
+            }
+        ]
+    ).to_parquet(funda_path, index=False)
+
     names_path = tmp_path / "data" / "wrds" / "crsp_names" / "year=2020" / "part.parquet"
     names_path.parent.mkdir(parents=True)
     pd.DataFrame(
@@ -161,8 +181,13 @@ def test_monthly_panel_uses_effective_dates_and_point_in_time_names(tmp_path: Pa
     feb = panel.loc[panel["date"] == pd.Timestamp("2020-02-29")].iloc[0]
     assert pd.isna(jan["inflation"])
     assert feb["inflation"] == 0.5
+    assert feb["d_inflation"] == 0.5
+    assert round(feb["profitability"], 6) == round(10.0 / 55.0, 6)
+    assert round(feb["leverage"], 6) == 0.25
+    assert round(feb["book_to_market"], 6) == round(55.0 / (1100.0 / 1000.0), 6)
     manifest = read_json(tmp_path / "manifests" / "panel" / "monthly_panel.json")
     assert manifest["rows"] == 2
+    assert "profitability" in manifest["accounting_controls"]
 
 
 def test_future_compound_return_sorts_by_firm_date_before_horizon():

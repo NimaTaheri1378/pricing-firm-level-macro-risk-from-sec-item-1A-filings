@@ -112,7 +112,7 @@ def _read_parquet_tree(path: Path, columns: list[str] | None = None) -> pd.DataF
     files = _parquet_tree(path)
     if not files:
         return pd.DataFrame()
-    frames = [pd.read_parquet(file, columns=columns) for file in files]
+    frames = [frame for file in files if not (frame := pd.read_parquet(file, columns=columns)).empty]
     return pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
 
 
@@ -349,6 +349,101 @@ def _linked_cik_universe(root: Path) -> list[str]:
     company = company[company["gvkey"].astype(str).isin(gvkeys)].copy()
     company["cik"] = company["cik"].astype(str).str.extract(r"(\d+)")[0].str.zfill(10)
     return sorted(company["cik"].dropna().drop_duplicates().tolist())
+
+
+def _first_existing_numeric(frame: pd.DataFrame, columns: list[str]) -> pd.Series:
+    values = pd.Series(np.nan, index=frame.index, dtype="float64")
+    for column in columns:
+        if column in frame.columns:
+            values = values.fillna(pd.to_numeric(frame[column], errors="coerce"))
+    return values
+
+
+def _build_accounting_controls(root: Path) -> pd.DataFrame:
+    funda = _read_parquet_tree(root / "data" / "wrds" / "comp_funda")
+    ccm = _read_parquet_tree(root / "data" / "wrds" / "ccm_link")
+    if funda.empty or ccm.empty:
+        return pd.DataFrame()
+    funda.columns = [col.lower() for col in funda.columns]
+    ccm.columns = [col.lower() for col in ccm.columns]
+    if not {"gvkey", "datadate"}.issubset(funda.columns) or not {"gvkey", "lpermno"}.issubset(
+        ccm.columns
+    ):
+        return pd.DataFrame()
+
+    funda = funda.copy()
+    funda["gvkey"] = funda["gvkey"].astype(str)
+    funda["datadate"] = pd.to_datetime(funda["datadate"], errors="coerce")
+    funda = funda.dropna(subset=["gvkey", "datadate"]).sort_values(["gvkey", "datadate"])
+
+    assets = _first_existing_numeric(funda, ["at"])
+    liabilities = _first_existing_numeric(funda, ["lt"])
+    seq = _first_existing_numeric(funda, ["seq"])
+    ceq = _first_existing_numeric(funda, ["ceq"])
+    preferred = _first_existing_numeric(funda, ["pstkrv", "pstkl", "pstk"]).fillna(0)
+    deferred_tax = _first_existing_numeric(funda, ["txditc"]).fillna(0)
+    book_equity = seq.fillna(ceq + preferred).fillna(assets - liabilities) + deferred_tax - preferred
+
+    income = _first_existing_numeric(funda, ["ib", "oancf"])
+    debt = _first_existing_numeric(funda, ["dltt"]).fillna(0) + _first_existing_numeric(funda, ["dlc"]).fillna(0)
+    controls = pd.DataFrame(
+        {
+            "gvkey": funda["gvkey"],
+            "datadate": funda["datadate"],
+            "available_date": funda["datadate"] + pd.DateOffset(months=6),
+            "book_equity": book_equity.where(book_equity > 0),
+            "assets": assets.where(assets > 0),
+            "profitability": income / book_equity.where(book_equity > 0),
+            "leverage": debt / assets.where(assets > 0),
+            "sic": funda["sic"] if "sic" in funda.columns else pd.NA,
+        }
+    )
+    controls["investment"] = controls.groupby("gvkey")["assets"].pct_change()
+    controls = controls.replace([np.inf, -np.inf], np.nan).dropna(
+        subset=["gvkey", "available_date"]
+    )
+
+    ccm = ccm.rename(columns={"lpermno": "permno"}).copy()
+    ccm["gvkey"] = ccm["gvkey"].astype(str)
+    ccm["permno"] = pd.to_numeric(ccm["permno"], errors="coerce")
+    if "linkdt" in ccm.columns:
+        ccm["linkdt"] = pd.to_datetime(ccm["linkdt"], errors="coerce").fillna(
+            pd.Timestamp("1900-01-01")
+        )
+    else:
+        ccm["linkdt"] = pd.Timestamp("1900-01-01")
+    if "linkenddt" in ccm.columns:
+        ccm["linkenddt"] = pd.to_datetime(ccm["linkenddt"], errors="coerce").fillna(
+            pd.Timestamp("2100-01-01")
+        )
+    else:
+        ccm["linkenddt"] = pd.Timestamp("2100-01-01")
+    if "linktype" in ccm.columns:
+        ccm = ccm[ccm["linktype"].isin(["LU", "LC", "LS"])]
+    if "linkprim" in ccm.columns:
+        ccm = ccm[ccm["linkprim"].isin(["P", "C"])]
+    linked = controls.merge(ccm, on="gvkey", how="inner")
+    linked = linked[
+        (linked["available_date"] >= linked["linkdt"])
+        & (linked["available_date"] <= linked["linkenddt"])
+    ].dropna(subset=["permno"])
+    linked["permno"] = linked["permno"].astype(int)
+    keep = [
+        "permno",
+        "available_date",
+        "gvkey",
+        "book_equity",
+        "assets",
+        "profitability",
+        "investment",
+        "leverage",
+        "sic",
+    ]
+    return (
+        linked[keep]
+        .sort_values(["permno", "available_date"])
+        .drop_duplicates(["permno", "available_date"], keep="last")
+    )
 
 
 def _sec_rows_for_cik(cik: str, delay_seconds: float, include_historical: bool) -> list[dict[str, Any]]:
@@ -786,6 +881,24 @@ def _build_monthly_panel(root: Path) -> int:
     )
     panel = panel.sort_values(["permno", "date"])
     panel["ret_fwd_1m"] = panel.groupby("permno")["ret_adj"].shift(-1)
+    for topic in topic_cols:
+        panel[f"d_{topic}"] = panel.groupby("permno")[topic].transform(
+            lambda x: x.fillna(0).diff()
+        )
+
+    controls = _build_accounting_controls(root)
+    if not controls.empty:
+        panel = pd.merge_asof(
+            panel.sort_values(["date", "permno"]),
+            controls.sort_values(["available_date", "permno"]),
+            by="permno",
+            left_on="date",
+            right_on="available_date",
+            direction="backward",
+        ).sort_values(["permno", "date"])
+        if {"book_equity", "market_equity"}.issubset(panel.columns):
+            market_equity_m = (panel["market_equity"] / 1000).where(panel["market_equity"] > 0)
+            panel["book_to_market"] = panel["book_equity"] / market_equity_m
     out = root / "data" / "panel" / "monthly_panel.parquet"
     out.parent.mkdir(parents=True, exist_ok=True)
     panel.to_parquet(out, index=False)
@@ -795,6 +908,12 @@ def _build_monthly_panel(root: Path) -> int:
         rows=int(len(panel)),
         permnos=int(panel["permno"].nunique()),
         topic_columns=topic_cols,
+        exposure_change_columns=[f"d_{topic}" for topic in topic_cols],
+        accounting_controls=sorted(
+            col
+            for col in ["book_to_market", "profitability", "investment", "leverage", "assets"]
+            if col in panel.columns
+        ),
         output=str(out),
     )
     return int(len(panel))
@@ -1050,6 +1169,58 @@ def _robustness_summary(panel: pd.DataFrame, topic_cols: list[str], out_dir: Pat
     return {"robustness_specs": int(len(table)), "robustness_topics": int(table["topic"].nunique())}
 
 
+def _sample_and_topic_validation_tables(
+    panel: pd.DataFrame, topic_cols: list[str], out_dir: Path
+) -> dict[str, Any]:
+    work = panel.copy()
+    work["year"] = pd.to_datetime(work["date"], errors="coerce").dt.year
+    active = work[topic_cols].notna().any(axis=1) if topic_cols else pd.Series(False, index=work.index)
+    sample = (
+        work.assign(active_topic_exposure=active)
+        .groupby("year")
+        .agg(
+            rows=("permno", "size"),
+            permnos=("permno", "nunique"),
+            active_exposure_rows=("active_topic_exposure", "sum"),
+            filings=("accession", "nunique"),
+        )
+        .reset_index()
+    )
+    sample["active_exposure_share"] = sample["active_exposure_rows"] / sample["rows"].replace(0, np.nan)
+    sample.to_csv(out_dir / "sample_counts_by_year.csv", index=False)
+
+    topic_rows: list[dict[str, Any]] = []
+    for topic in topic_cols:
+        values = pd.to_numeric(work[topic], errors="coerce")
+        change_col = f"d_{topic}"
+        changes = (
+            pd.to_numeric(work[change_col], errors="coerce")
+            if change_col in work.columns
+            else pd.Series(np.nan, index=work.index)
+        )
+        topic_rows.append(
+            {
+                "topic": topic,
+                "nonmissing_rows": int(values.notna().sum()),
+                "mean_exposure": float(values.mean()) if values.notna().any() else np.nan,
+                "p90_exposure": float(values.quantile(0.90)) if values.notna().any() else np.nan,
+                "mean_abs_monthly_change": float(changes.abs().mean())
+                if changes.notna().any()
+                else np.nan,
+            }
+        )
+    topic_table = pd.DataFrame(topic_rows)
+    topic_table.to_csv(out_dir / "topic_validation_summary.csv", index=False)
+    if topic_cols:
+        by_year = work.groupby("year")[topic_cols].mean().reset_index()
+        by_year.to_csv(out_dir / "topic_exposure_by_year.csv", index=False)
+    return {
+        "sample_years": int(sample["year"].nunique()) if not sample.empty else 0,
+        "sample_rows": int(sample["rows"].sum()) if not sample.empty else 0,
+        "topic_validation_topics": int(len(topic_rows)),
+    }
+
+
 def _econometrics_and_figures(root: Path) -> dict[str, Any]:
     panel_path = root / "data" / "panel" / "monthly_panel.parquet"
     if not panel_path.exists():
@@ -1065,7 +1236,13 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
         panel["log_me"] = np.log(panel["market_equity"].where(panel["market_equity"] > 0))
     else:
         panel["log_me"] = np.nan
-    xcols = topic_cols[:8] + (["log_me"] if "log_me" in panel.columns else [])
+    delta_cols = [f"d_{col}" for col in topic_cols[:8] if f"d_{col}" in panel.columns]
+    control_cols = [
+        col
+        for col in ["log_me", "book_to_market", "profitability", "investment", "leverage"]
+        if col in panel.columns
+    ]
+    xcols = topic_cols[:8] + delta_cols + control_cols
     reg_rows: list[dict[str, Any]] = []
     for date, group in panel.dropna(subset=["ret_fwd_1m"]).groupby("date"):
         g = group[["ret_fwd_1m", *xcols]].replace([np.inf, -np.inf], np.nan).dropna()
@@ -1135,6 +1312,7 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
         plt.close(fig)
 
     metrics: dict[str, Any] = {"regression_months": int(len(regs)), "topic_columns": topic_cols}
+    metrics.update(_sample_and_topic_validation_tables(panel, topic_cols, out_dir))
     metrics.update(_rank_ic_table(panel, topic_cols, out_dir))
     metrics.update(_decile_spread_table(panel, topic_cols, out_dir, fig_dir, public_fig_dir))
     metrics.update(_event_month_response(root, panel, topic_cols, out_dir))

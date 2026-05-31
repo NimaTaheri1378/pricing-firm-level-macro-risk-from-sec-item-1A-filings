@@ -50,6 +50,10 @@ challenger, and a CUDA PyTorch MLP when GPUs are visible. On a two-GPU Amarel
 allocation the PyTorch model uses `DataParallel` and records the CUDA device count
 in the ignored results manifest.
 
+The monthly panel also carries filing-driven exposure changes and lagged
+Compustat controls such as book-to-market, profitability, investment, and leverage
+using a six-month accounting availability lag.
+
 ## Public-Safe Rule
 
 Before any push, run:

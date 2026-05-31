@@ -5,13 +5,19 @@ risk-factor disclosures. Each exposure becomes active only after the SEC accepta
 date when available, with filing date as the fallback, and is merged into CRSP
 monthly observations through Compustat and CCM identifiers.
 
+Accounting controls are merged with a six-month availability lag from Compustat
+annual filing dates, then mapped through CCM link dates before they enter the
+monthly return-prediction panel. The panel also records month-to-month changes in
+each active topic exposure so 10-Q updates can be tested separately from exposure
+levels.
+
 The first implementation uses a transparent seed-taxonomy scorer. Embedding-based
 extensions are isolated behind the same topic-score interface so they can be added
 without changing downstream panel or econometric code.
 
-Baseline tests include cross-sectional return regressions, rank information
-coefficients, exposure-sorted portfolio spreads, event-month response tables for
-large macro shocks, crisis-period and size-sample robustness slices, sparse
-predictive models with temporal train/test discipline, an optional LightGBM
-challenger, and a CUDA-backed PyTorch MLP that uses the Amarel GPUs during the
-scaled modeling stage.
+Baseline tests include sample and topic-validation tables, cross-sectional return
+regressions, rank information coefficients, exposure-sorted portfolio spreads,
+event-month response tables for large macro shocks, crisis-period and size-sample
+robustness slices, sparse predictive models with temporal train/test discipline,
+an optional LightGBM challenger, and a CUDA-backed PyTorch MLP that uses the
+Amarel GPUs during the scaled modeling stage.

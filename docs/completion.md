@@ -26,6 +26,8 @@ public-safety checks. A partial run or one completed stage is not completion.
 | Topic exposure matrix | `manifests/features/topic_scores/<year>.json` | Pending full Item 1A completion |
 | Macro series and shocks from FRED/BLS/BEA/EIA | `manifests/macro/*.json` | Implemented for current run, verify after full run |
 | Point-in-time monthly panel | `manifests/panel/monthly_panel.json` | Pending topic exposures |
+| Lagged Compustat controls and exposure-change variables | Panel manifest fields `accounting_controls` and `exposure_change_columns` | Pending panel |
+| Sample and topic-validation tables | `artifacts/tables/sample_counts_by_year.csv`, `topic_validation_summary.csv`, `topic_exposure_by_year.csv` | Pending panel |
 | Econometric tables and exposure-sorted figures | `manifests/results/econometrics_figures.json`, `artifacts/tables/`, `docs/figures/` | Pending panel |
 | Rank-IC, decile spread, event-response, and robustness tables | `artifacts/tables/rank_ic_*`, `topic_decile_*`, `event_month_*`, `robustness_summary.csv` | Pending panel |
 | Predictive ML models | ElasticNet, optional LightGBM feature importance, and CUDA MLP metrics in results manifest | Pending panel |
