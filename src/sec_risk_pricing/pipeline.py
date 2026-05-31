@@ -568,6 +568,7 @@ def _build_monthly_panel(root: Path) -> int:
     topics = _read_parquet_tree(root / "data" / "features" / "topic_scores")
     company_path = root / "data" / "wrds" / "comp_company_cik.parquet"
     ccm = _read_parquet_tree(root / "data" / "wrds" / "ccm_link")
+    names = _read_parquet_tree(root / "data" / "wrds" / "crsp_names")
     if crsp.empty or topics.empty or not company_path.exists() or ccm.empty:
         return 0
     company = pd.read_parquet(company_path)
@@ -623,8 +624,35 @@ def _build_monthly_panel(root: Path) -> int:
 
     crsp["date"] = pd.to_datetime(crsp["date"], errors="coerce")
     crsp["permno"] = pd.to_numeric(crsp["permno"], errors="coerce")
-    crsp = crsp.dropna(subset=["permno", "date"]).sort_values(["permno", "date"])
+    crsp = crsp.dropna(subset=["permno", "date"]).sort_values(["date", "permno"])
     crsp["permno"] = crsp["permno"].astype(int)
+    if not names.empty:
+        names.columns = [col.lower() for col in names.columns]
+        if {"permno", "namedt", "nameendt", "shrcd", "exchcd"}.issubset(names.columns):
+            names["permno"] = pd.to_numeric(names["permno"], errors="coerce")
+            names["namedt"] = pd.to_datetime(names["namedt"], errors="coerce")
+            names["nameendt"] = pd.to_datetime(names["nameendt"], errors="coerce").fillna(
+                pd.Timestamp("2100-01-01")
+            )
+            names["shrcd"] = pd.to_numeric(names["shrcd"], errors="coerce")
+            names["exchcd"] = pd.to_numeric(names["exchcd"], errors="coerce")
+            names = names.dropna(subset=["permno", "namedt"]).sort_values(["namedt", "permno"])
+            names["permno"] = names["permno"].astype(int)
+            name_cols = ["permno", "namedt", "nameendt", "shrcd", "exchcd"]
+            names_pt = pd.merge_asof(
+                crsp[["permno", "date"]].sort_values(["date", "permno"]),
+                names[name_cols],
+                by="permno",
+                left_on="date",
+                right_on="namedt",
+                direction="backward",
+            )
+            keep = (
+                (names_pt["date"] <= names_pt["nameendt"])
+                & names_pt["shrcd"].isin([10, 11])
+                & names_pt["exchcd"].isin([1, 2, 3])
+            )
+            crsp = crsp.loc[keep.to_numpy()].copy()
     for col in ["ret", "retx", "dlret", "prc", "shrout"]:
         if col in crsp.columns:
             crsp[col] = pd.to_numeric(crsp[col], errors="coerce")
@@ -636,8 +664,8 @@ def _build_monthly_panel(root: Path) -> int:
         crsp["market_equity"] = crsp["prc"].abs() * crsp["shrout"]
 
     panel = pd.merge_asof(
-        crsp.sort_values(["permno", "date"]),
-        links.sort_values(["permno", "filing_date"]),
+        crsp.sort_values(["date", "permno"]),
+        links.sort_values(["filing_date", "permno"]),
         by="permno",
         left_on="date",
         right_on="filing_date",
@@ -838,6 +866,23 @@ def full(run_id: str) -> dict[str, Any]:
         ],
         start_year=start_year,
         end_year=end_year,
+    )
+    logger.info("pull_crsp_names")
+    summary["crsp_names_rows"] = _single_wrds_table_pull(
+        root=settings.root,
+        schema=schema,
+        label="crsp_names",
+        desired_cols=[
+            "permno",
+            "namedt",
+            "nameendt",
+            "shrcd",
+            "exchcd",
+            "siccd",
+            "ncusip",
+            "ticker",
+            "comnam",
+        ],
     )
 
     logger.info("pull_compustat_funda")
