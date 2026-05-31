@@ -9,6 +9,7 @@ from sec_risk_pricing.pipeline import (
     _build_monthly_panel,
     _collapse_date_ranges,
     _daily_event_study_tables,
+    _embedding_pca_figure,
     _effective_date_from_record,
     _event_month_response,
     _figure_quality_checks,
@@ -19,6 +20,7 @@ from sec_risk_pricing.pipeline import (
     _shock_topic,
     _to_naive_date,
     _topic_exposure_build,
+    _topic_year_heatmap,
     _topic_managed_factor_discovery,
 )
 
@@ -380,6 +382,43 @@ def test_topic_managed_factor_discovery_writes_pca_outputs(tmp_path: Path):
     assert (out_dir / "topic_managed_portfolio_returns.csv").exists()
     assert (out_dir / "topic_factor_pca_loadings.csv").exists()
     assert (public_fig_dir / "latent_topic_factors.png").exists()
+
+
+def test_embedding_pca_and_topic_heatmap_write_public_figures(tmp_path: Path):
+    embedding_path = tmp_path / "data" / "features" / "filing_embeddings" / "year=2020" / "part.parquet"
+    embedding_path.parent.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {
+                "cik": f"{idx:010d}",
+                "accession": f"0000000000-20-{idx:06d}",
+                "form": "10-K",
+                "filing_date": f"2020-0{idx + 1}-15",
+                "embedding": [float(idx), float(idx + 1), float(idx + 2)],
+            }
+            for idx in range(4)
+        ]
+    ).to_parquet(embedding_path, index=False)
+    panel = pd.DataFrame(
+        [
+            {"date": "2020-01-31", "inflation": 0.1, "rates": 0.2},
+            {"date": "2021-01-31", "inflation": 0.4, "rates": 0.1},
+        ]
+    )
+    out_dir = tmp_path / "artifacts" / "tables"
+    fig_dir = tmp_path / "artifacts" / "figures"
+    public_fig_dir = tmp_path / "docs" / "figures"
+    fig_dir.mkdir(parents=True)
+    public_fig_dir.mkdir(parents=True)
+
+    pca_metrics = _embedding_pca_figure(tmp_path, out_dir, fig_dir, public_fig_dir)
+    heat_metrics = _topic_year_heatmap(panel, ["inflation", "rates"], fig_dir, public_fig_dir)
+
+    assert pca_metrics["embedding_pca_rows"] == 4
+    assert heat_metrics["topic_year_heatmap_topics"] == 2
+    assert (out_dir / "filing_embedding_pca_sample.csv").exists()
+    assert (public_fig_dir / "filing_embedding_pca.png").exists()
+    assert (public_fig_dir / "topic_year_heatmap.png").exists()
 
 
 def test_event_month_response_writes_topic_event_tables(tmp_path: Path):

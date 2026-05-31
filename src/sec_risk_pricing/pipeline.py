@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import matplotlib.pyplot as plt
+from matplotlib.colors import LinearSegmentedColormap
 import numpy as np
 import pandas as pd
 import requests
@@ -2186,6 +2187,98 @@ def _figure_quality_checks(root: Path) -> dict[str, Any]:
     }
 
 
+def _embedding_pca_figure(
+    root: Path,
+    out_dir: Path,
+    fig_dir: Path,
+    public_fig_dir: Path,
+    max_points: int = 5000,
+) -> dict[str, Any]:
+    embeddings = _read_parquet_tree(root / "data" / "features" / "filing_embeddings")
+    if embeddings.empty or "embedding" not in embeddings.columns:
+        return {"embedding_pca_rows": 0}
+    embeddings = embeddings.dropna(subset=["embedding"]).copy()
+    if embeddings.empty:
+        return {"embedding_pca_rows": 0}
+    if len(embeddings) > max_points:
+        embeddings = embeddings.sample(max_points, random_state=1378).sort_values(
+            [col for col in ["filing_date", "accession"] if col in embeddings.columns]
+        )
+    try:
+        matrix = np.vstack(embeddings["embedding"].map(lambda values: np.asarray(values, dtype="float32")))
+    except Exception:
+        return {"embedding_pca_rows": 0, "embedding_pca_error": "invalid_embedding_vectors"}
+    if matrix.ndim != 2 or matrix.shape[0] < 3 or matrix.shape[1] < 2:
+        return {"embedding_pca_rows": int(matrix.shape[0]) if matrix.ndim == 2 else 0}
+    matrix = matrix - matrix.mean(axis=0, keepdims=True)
+    u, singular_values, _ = np.linalg.svd(matrix, full_matrices=False)
+    coords = u[:, :2] * singular_values[:2]
+    out = embeddings[[col for col in ["cik", "accession", "form", "filing_date"] if col in embeddings.columns]].copy()
+    out["pc1"] = coords[:, 0]
+    out["pc2"] = coords[:, 1]
+    out["filing_year"] = pd.to_datetime(out.get("filing_date"), errors="coerce").dt.year
+    out_dir.mkdir(parents=True, exist_ok=True)
+    out.to_csv(out_dir / "filing_embedding_pca_sample.csv", index=False)
+
+    fig, ax = plt.subplots(figsize=(9, 6))
+    colors = out["filing_year"].fillna(out["filing_year"].median()).to_numpy()
+    scatter = ax.scatter(out["pc1"], out["pc2"], c=colors, s=8, alpha=0.45, cmap="viridis")
+    ax.set_title("Item 1A Filing Embedding PCA Sample")
+    ax.set_xlabel("PC1")
+    ax.set_ylabel("PC2")
+    ax.grid(alpha=0.2)
+    fig.colorbar(scatter, ax=ax, label="Filing year")
+    fig.tight_layout()
+    for dest in [fig_dir / "filing_embedding_pca.png", public_fig_dir / "filing_embedding_pca.png"]:
+        fig.savefig(dest, dpi=180)
+    plt.close(fig)
+    total_variance = float(np.sum(singular_values**2))
+    explained = (
+        (singular_values[:2] ** 2) / total_variance if total_variance > 0 else np.zeros(2)
+    )
+    return {
+        "embedding_pca_rows": int(len(out)),
+        "embedding_pca_variance_pc1": float(explained[0]) if len(explained) else None,
+        "embedding_pca_variance_pc2": float(explained[1]) if len(explained) > 1 else None,
+    }
+
+
+def _topic_year_heatmap(
+    panel: pd.DataFrame,
+    topic_cols: list[str],
+    fig_dir: Path,
+    public_fig_dir: Path,
+) -> dict[str, Any]:
+    if not topic_cols or "date" not in panel.columns:
+        return {"topic_year_heatmap_topics": 0}
+    work = panel.copy()
+    work["year"] = pd.to_datetime(work["date"], errors="coerce").dt.year
+    heat = work.groupby("year")[topic_cols].mean().dropna(how="all")
+    if heat.empty:
+        return {"topic_year_heatmap_topics": 0}
+    topic_order = heat.mean().sort_values(ascending=False).index[: min(12, len(topic_cols))]
+    heat = heat[topic_order].T
+    cmap = LinearSegmentedColormap.from_list("sec_topic_heat", ["#eef2f1", "#76a5a8", "#233b56"])
+    fig, ax = plt.subplots(figsize=(12, max(4.5, 0.35 * len(heat))))
+    image = ax.imshow(heat.to_numpy(), aspect="auto", cmap=cmap)
+    ax.set_title("Average Active Topic Exposure by Filing Year")
+    ax.set_xlabel("Year")
+    ax.set_ylabel("Topic")
+    ax.set_xticks(range(len(heat.columns)))
+    ax.set_xticklabels([str(int(year)) for year in heat.columns], rotation=45, ha="right")
+    ax.set_yticks(range(len(heat.index)))
+    ax.set_yticklabels([str(topic) for topic in heat.index])
+    fig.colorbar(image, ax=ax, label="Mean exposure")
+    fig.tight_layout()
+    for dest in [fig_dir / "topic_year_heatmap.png", public_fig_dir / "topic_year_heatmap.png"]:
+        fig.savefig(dest, dpi=180)
+    plt.close(fig)
+    return {
+        "topic_year_heatmap_topics": int(len(heat.index)),
+        "topic_year_heatmap_years": int(len(heat.columns)),
+    }
+
+
 def _econometrics_and_figures(root: Path) -> dict[str, Any]:
     panel_path = root / "data" / "panel" / "monthly_panel.parquet"
     if not panel_path.exists():
@@ -2302,6 +2395,8 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
         "control_columns": control_cols,
     }
     metrics.update(_sample_and_topic_validation_tables(panel, topic_cols, out_dir))
+    metrics.update(_topic_year_heatmap(panel, topic_cols, fig_dir, public_fig_dir))
+    metrics.update(_embedding_pca_figure(root, out_dir, fig_dir, public_fig_dir))
     metrics.update(_rank_ic_table(panel, topic_cols, out_dir, target_col))
     metrics.update(_decile_spread_table(panel, topic_cols, out_dir, fig_dir, public_fig_dir, target_col))
     target_col_3m = (
