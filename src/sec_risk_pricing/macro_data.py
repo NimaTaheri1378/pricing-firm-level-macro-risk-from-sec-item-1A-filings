@@ -36,6 +36,16 @@ def _get_json(
     return response.json()
 
 
+def _bea_api_error(payload: dict[str, Any]) -> dict[str, Any] | None:
+    api = payload.get("BEAAPI", {})
+    if api.get("Error"):
+        return api["Error"]
+    results = api.get("Results", {})
+    if isinstance(results, dict) and results.get("Error"):
+        return results["Error"]
+    return None
+
+
 def api_smoke(manifest_path: Path) -> dict[str, Any]:
     load_dotenv()
     checks: dict[str, Any] = {}
@@ -82,15 +92,24 @@ def api_smoke(manifest_path: Path) -> dict[str, Any]:
         if bea_key:
             payload = _get_json(
                 "https://apps.bea.gov/api/data",
-                params={"UserID": bea_key, "method": "GETDATASETLIST", "ResultFormat": "JSON"},
+                params={
+                    "UserID": bea_key,
+                    "method": "GETDATA",
+                    "DataSetName": "NIPA",
+                    "TableName": "T10101",
+                    "LineNumber": "1",
+                    "Frequency": "Q",
+                    "Year": "2020",
+                    "ResultFormat": "JSON",
+                },
                 timeout=timeout,
             )
-            api = payload.get("BEAAPI", {})
-            if api.get("Error"):
+            if _bea_api_error(payload):
                 checks["bea"] = {"ok": False, "error_type": "BEAAPIError"}
             else:
-                datasets = api.get("Results", {}).get("Dataset", [])
-                checks["bea"] = {"ok": True, "datasets": len(datasets)}
+                rows = payload.get("BEAAPI", {}).get("Results", {}).get("Data", [])
+                rows = [row for row in rows if str(row.get("LineNumber")) == "1"]
+                checks["bea"] = {"ok": True, "rows": len(rows)}
         else:
             checks["bea"] = {"ok": False, "reason": "missing_key"}
     except Exception as exc:
@@ -229,9 +248,8 @@ def fetch_bea_nipa_gdp(start_year: int, end_year: int, out_path: Path, manifest_
         },
         timeout=45,
     )
-    api = payload.get("BEAAPI", {})
-    if api.get("Error"):
-        error = api["Error"]
+    error = _bea_api_error(payload)
+    if error:
         raise RuntimeError(
             f"BEA API error {error.get('APIErrorCode')}: {error.get('APIErrorDescription')}"
         )
@@ -239,6 +257,8 @@ def fetch_bea_nipa_gdp(start_year: int, end_year: int, out_path: Path, manifest_
     data = pd.DataFrame(rows)
     if not data.empty:
         data = data.rename(columns={"TimePeriod": "period", "DataValue": "value"})
+        if "LineNumber" in data.columns:
+            data = data[data["LineNumber"].astype(str) == "1"].copy()
         data["year"] = pd.to_numeric(data["period"].astype(str).str[:4], errors="coerce")
         data = data[(data["year"] >= start_year) & (data["year"] <= end_year)].copy()
         data["series_id"] = "BEA_NIPA_T10101_L1_GDP"
