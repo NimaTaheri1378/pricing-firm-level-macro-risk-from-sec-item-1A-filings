@@ -236,6 +236,12 @@ def _single_wrds_table_pull(
 
 
 def _comp_company_universe(root: Path, schema: dict[str, Any]) -> pd.DataFrame:
+    out = root / "data" / "wrds" / "comp_company_cik.parquet"
+    manifest = root / "manifests" / "wrds" / "comp_company_cik.json"
+    existing = read_json(manifest)
+    if existing.get("status") == "success" and out.exists():
+        return pd.read_parquet(out)
+
     selected = schema.get("selected", {}).get("comp_company")
     lib, table = _split_table(selected)
     if not lib or not table:
@@ -252,11 +258,10 @@ def _comp_company_universe(root: Path, schema: dict[str, Any]) -> pd.DataFrame:
         db.close()
     frame["cik"] = frame["cik"].astype(str).str.extract(r"(\d+)")[0].str.zfill(10)
     frame = frame.dropna(subset=["cik"]).drop_duplicates("cik")
-    out = root / "data" / "wrds" / "comp_company_cik.parquet"
     out.parent.mkdir(parents=True, exist_ok=True)
     frame.to_parquet(out, index=False)
     write_manifest(
-        root / "manifests" / "wrds" / "comp_company_cik.json",
+        manifest,
         "success",
         rows=int(len(frame)),
         output=str(out),
