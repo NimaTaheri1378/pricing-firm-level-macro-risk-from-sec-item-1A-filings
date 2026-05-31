@@ -172,6 +172,15 @@ def test_monthly_panel_uses_effective_dates_and_point_in_time_names(tmp_path: Pa
         ]
     ).to_parquet(names_path, index=False)
 
+    factors_path = tmp_path / "data" / "factors" / "french_factors_monthly.parquet"
+    factors_path.parent.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {"date": "2020-01-31", "mkt_rf": 0.01, "smb": 0.0, "hml": 0.0, "rf": 0.001},
+            {"date": "2020-02-29", "mkt_rf": 0.02, "smb": 0.0, "hml": 0.0, "rf": 0.002},
+        ]
+    ).to_parquet(factors_path, index=False)
+
     rows = _build_monthly_panel(tmp_path)
 
     assert rows == 2
@@ -185,9 +194,12 @@ def test_monthly_panel_uses_effective_dates_and_point_in_time_names(tmp_path: Pa
     assert round(feb["profitability"], 6) == round(10.0 / 55.0, 6)
     assert round(feb["leverage"], 6) == 0.25
     assert round(feb["book_to_market"], 6) == round(55.0 / (1100.0 / 1000.0), 6)
+    assert round(jan["ret_excess"], 6) == 0.009
+    assert round(jan["ret_fwd_excess_1m"], 6) == 0.018
     manifest = read_json(tmp_path / "manifests" / "panel" / "monthly_panel.json")
     assert manifest["rows"] == 2
     assert "profitability" in manifest["accounting_controls"]
+    assert manifest["factor_columns"] == ["hml", "mkt_rf", "rf", "smb"]
 
 
 def test_future_compound_return_sorts_by_firm_date_before_horizon():

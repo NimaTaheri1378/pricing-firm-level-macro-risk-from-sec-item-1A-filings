@@ -17,6 +17,7 @@ import yaml
 from . import __version__
 from .audit import scan_tracked_files
 from .config import load_settings, secret_status
+from .factor_data import fetch_french_factors
 from .figures import topic_bar
 from .log import setup_logging
 from .macro_data import (
@@ -446,6 +447,21 @@ def _build_accounting_controls(root: Path) -> pd.DataFrame:
     )
 
 
+def _read_monthly_factors(root: Path) -> pd.DataFrame:
+    path = root / "data" / "factors" / "french_factors_monthly.parquet"
+    if not path.exists():
+        return pd.DataFrame()
+    factors = pd.read_parquet(path)
+    if factors.empty or "date" not in factors.columns:
+        return pd.DataFrame()
+    factors = factors.copy()
+    factors["date"] = pd.to_datetime(factors["date"], errors="coerce") + pd.offsets.MonthEnd(0)
+    for col in factors.columns:
+        if col != "date":
+            factors[col] = pd.to_numeric(factors[col], errors="coerce")
+    return factors.dropna(subset=["date"]).sort_values("date")
+
+
 def _sec_rows_for_cik(cik: str, delay_seconds: float, include_historical: bool) -> list[dict[str, Any]]:
     if include_historical:
         return all_submission_rows(cik, delay_seconds=delay_seconds)
@@ -871,6 +887,12 @@ def _build_monthly_panel(root: Path) -> int:
     if {"prc", "shrout"}.issubset(crsp.columns):
         crsp["market_equity"] = crsp["prc"].abs() * crsp["shrout"]
 
+    factors = _read_monthly_factors(root)
+    if not factors.empty:
+        crsp = crsp.merge(factors, on="date", how="left")
+        if "rf" in crsp.columns:
+            crsp["ret_excess"] = crsp["ret_adj"] - crsp["rf"]
+
     panel = pd.merge_asof(
         crsp.sort_values(["date", "permno"]),
         links.sort_values(["effective_date", "permno"]),
@@ -881,6 +903,8 @@ def _build_monthly_panel(root: Path) -> int:
     )
     panel = panel.sort_values(["permno", "date"])
     panel["ret_fwd_1m"] = panel.groupby("permno")["ret_adj"].shift(-1)
+    if "ret_excess" in panel.columns:
+        panel["ret_fwd_excess_1m"] = panel.groupby("permno")["ret_excess"].shift(-1)
     for topic in topic_cols:
         panel[f"d_{topic}"] = panel.groupby("permno")[topic].transform(
             lambda x: x.fillna(0).diff()
@@ -914,6 +938,9 @@ def _build_monthly_panel(root: Path) -> int:
             for col in ["book_to_market", "profitability", "investment", "leverage", "assets"]
             if col in panel.columns
         ),
+        factor_columns=sorted(
+            col for col in ["mkt_rf", "smb", "hml", "rmw", "cma", "mom", "rf"] if col in panel.columns
+        ),
         output=str(out),
     )
     return int(len(panel))
@@ -923,18 +950,23 @@ def _topic_columns(frame: pd.DataFrame) -> list[str]:
     return [col for col in frame.columns if col in TOPIC_NAMES]
 
 
-def _rank_ic_table(panel: pd.DataFrame, topic_cols: list[str], out_dir: Path) -> dict[str, Any]:
+def _rank_ic_table(
+    panel: pd.DataFrame,
+    topic_cols: list[str],
+    out_dir: Path,
+    target_col: str = "ret_fwd_1m",
+) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
-    for date, group in panel.dropna(subset=["ret_fwd_1m"]).groupby("date"):
+    for date, group in panel.dropna(subset=[target_col]).groupby("date"):
         for topic in topic_cols:
-            g = group[[topic, "ret_fwd_1m"]].replace([np.inf, -np.inf], np.nan).dropna()
+            g = group[[topic, target_col]].replace([np.inf, -np.inf], np.nan).dropna()
             if len(g) < 50 or g[topic].nunique() < 5:
                 continue
             rows.append(
                 {
                     "date": date,
                     "topic": topic,
-                    "rank_ic": g[topic].rank().corr(g["ret_fwd_1m"].rank()),
+                    "rank_ic": g[topic].rank().corr(g[target_col].rank()),
                     "n": int(len(g)),
                 }
             )
@@ -960,12 +992,13 @@ def _decile_spread_table(
     out_dir: Path,
     fig_dir: Path,
     public_fig_dir: Path,
+    target_col: str = "ret_fwd_1m",
 ) -> dict[str, Any]:
     rows: list[dict[str, Any]] = []
     memberships: list[pd.DataFrame] = []
-    for date, group in panel.dropna(subset=["ret_fwd_1m"]).groupby("date"):
+    for date, group in panel.dropna(subset=[target_col]).groupby("date"):
         for topic in topic_cols:
-            g = group[["permno", topic, "ret_fwd_1m"]].replace([np.inf, -np.inf], np.nan).dropna()
+            g = group[["permno", topic, target_col]].replace([np.inf, -np.inf], np.nan).dropna()
             if len(g) < 100 or g[topic].nunique() < 10:
                 continue
             try:
@@ -973,8 +1006,8 @@ def _decile_spread_table(
             except ValueError:
                 continue
             tmp = g.assign(bucket=bucket)
-            high = tmp.loc[tmp["bucket"] == tmp["bucket"].max(), "ret_fwd_1m"].mean()
-            low = tmp.loc[tmp["bucket"] == tmp["bucket"].min(), "ret_fwd_1m"].mean()
+            high = tmp.loc[tmp["bucket"] == tmp["bucket"].max(), target_col].mean()
+            low = tmp.loc[tmp["bucket"] == tmp["bucket"].min(), target_col].mean()
             rows.append({"date": date, "topic": topic, "high_minus_low": high - low})
             memberships.append(tmp.assign(date=date)[["date", "permno", "topic", "bucket"]])
     spreads = pd.DataFrame(rows).sort_values(["topic", "date"]) if rows else pd.DataFrame()
@@ -1126,7 +1159,12 @@ def _event_month_response(root: Path, panel: pd.DataFrame, topic_cols: list[str]
     }
 
 
-def _robustness_summary(panel: pd.DataFrame, topic_cols: list[str], out_dir: Path) -> dict[str, Any]:
+def _robustness_summary(
+    panel: pd.DataFrame,
+    topic_cols: list[str],
+    out_dir: Path,
+    target_col: str = "ret_fwd_1m",
+) -> dict[str, Any]:
     if not topic_cols:
         return {"robustness_specs": 0}
     specs = {"all": panel}
@@ -1141,7 +1179,7 @@ def _robustness_summary(panel: pd.DataFrame, topic_cols: list[str], out_dir: Pat
     for name, frame in specs.items():
         for topic in topic_cols:
             spreads = []
-            for _, group in frame.dropna(subset=[topic, "ret_fwd_1m"]).groupby("date"):
+            for _, group in frame.dropna(subset=[topic, target_col]).groupby("date"):
                 if len(group) < 50 or group[topic].nunique() < 5:
                     continue
                 try:
@@ -1150,8 +1188,8 @@ def _robustness_summary(panel: pd.DataFrame, topic_cols: list[str], out_dir: Pat
                     continue
                 tmp = group.assign(bucket=bucket)
                 spreads.append(
-                    tmp.loc[tmp["bucket"] == tmp["bucket"].max(), "ret_fwd_1m"].mean()
-                    - tmp.loc[tmp["bucket"] == tmp["bucket"].min(), "ret_fwd_1m"].mean()
+                    tmp.loc[tmp["bucket"] == tmp["bucket"].max(), target_col].mean()
+                    - tmp.loc[tmp["bucket"] == tmp["bucket"].min(), target_col].mean()
                 )
             s = pd.Series(spreads, dtype="float64")
             denom = s.std() / np.sqrt(s.count()) if s.count() > 1 else np.nan
@@ -1221,6 +1259,51 @@ def _sample_and_topic_validation_tables(
     }
 
 
+def _factor_adjusted_long_short(
+    root: Path,
+    long_short: pd.DataFrame,
+    out_dir: Path,
+    lead_topic: str,
+) -> dict[str, Any]:
+    factors = _read_monthly_factors(root)
+    if long_short.empty or factors.empty:
+        return {"factor_alpha_terms": 0}
+    factor_cols = [col for col in ["mkt_rf", "smb", "hml", "rmw", "cma", "mom"] if col in factors.columns]
+    if not factor_cols:
+        return {"factor_alpha_terms": 0}
+    work = long_short[["date", "long_short"]].merge(
+        factors[["date", *factor_cols]], on="date", how="inner"
+    )
+    work = work.replace([np.inf, -np.inf], np.nan).dropna(subset=["long_short", *factor_cols])
+    if len(work) <= len(factor_cols) + 6:
+        return {"factor_alpha_terms": 0}
+    x = np.column_stack([np.ones(len(work)), work[factor_cols].to_numpy(float)])
+    y = work["long_short"].to_numpy(float)
+    beta = np.linalg.lstsq(x, y, rcond=None)[0]
+    resid = y - x @ beta
+    dof = max(1, len(work) - x.shape[1])
+    sigma2 = float(resid.T @ resid / dof)
+    xtx_inv = np.linalg.pinv(x.T @ x)
+    se = np.sqrt(np.diag(sigma2 * xtx_inv))
+    terms = ["alpha", *factor_cols]
+    table = pd.DataFrame(
+        {
+            "term": terms,
+            "estimate": beta,
+            "std_error": se,
+            "t_stat": np.divide(beta, se, out=np.full_like(beta, np.nan), where=se != 0),
+            "topic": lead_topic,
+            "months": int(len(work)),
+        }
+    )
+    table.to_csv(out_dir / f"{lead_topic}_factor_adjusted_long_short.csv", index=False)
+    return {
+        "factor_alpha_terms": int(len(table)),
+        "factor_alpha_months": int(len(work)),
+        "factor_alpha_topic": lead_topic,
+    }
+
+
 def _econometrics_and_figures(root: Path) -> dict[str, Any]:
     panel_path = root / "data" / "panel" / "monthly_panel.parquet"
     if not panel_path.exists():
@@ -1231,6 +1314,11 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
     topic_cols = _topic_columns(panel)
     if not topic_cols or "ret_fwd_1m" not in panel.columns:
         return {}
+    target_col = (
+        "ret_fwd_excess_1m"
+        if "ret_fwd_excess_1m" in panel.columns and panel["ret_fwd_excess_1m"].notna().any()
+        else "ret_fwd_1m"
+    )
     panel["date"] = pd.to_datetime(panel["date"], errors="coerce")
     if "market_equity" in panel.columns:
         panel["log_me"] = np.log(panel["market_equity"].where(panel["market_equity"] > 0))
@@ -1244,12 +1332,12 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
     ]
     xcols = topic_cols[:8] + delta_cols + control_cols
     reg_rows: list[dict[str, Any]] = []
-    for date, group in panel.dropna(subset=["ret_fwd_1m"]).groupby("date"):
-        g = group[["ret_fwd_1m", *xcols]].replace([np.inf, -np.inf], np.nan).dropna()
+    for date, group in panel.dropna(subset=[target_col]).groupby("date"):
+        g = group[[target_col, *xcols]].replace([np.inf, -np.inf], np.nan).dropna()
         if len(g) < max(50, len(xcols) + 5):
             continue
         x = np.column_stack([np.ones(len(g)), g[xcols].to_numpy(float)])
-        y = g["ret_fwd_1m"].to_numpy(float)
+        y = g[target_col].to_numpy(float)
         try:
             beta = np.linalg.lstsq(x, y, rcond=None)[0]
         except np.linalg.LinAlgError:
@@ -1286,7 +1374,7 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
 
     ls_rows = []
     lead = topic_cols[0]
-    for date, group in panel.dropna(subset=[lead, "ret_fwd_1m"]).groupby("date"):
+    for date, group in panel.dropna(subset=[lead, target_col]).groupby("date"):
         if group[lead].nunique() < 5 or len(group) < 50:
             continue
         try:
@@ -1294,8 +1382,8 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
         except ValueError:
             continue
         tmp = group.assign(bucket=q)
-        high = tmp.loc[tmp["bucket"] == tmp["bucket"].max(), "ret_fwd_1m"].mean()
-        low = tmp.loc[tmp["bucket"] == tmp["bucket"].min(), "ret_fwd_1m"].mean()
+        high = tmp.loc[tmp["bucket"] == tmp["bucket"].max(), target_col].mean()
+        low = tmp.loc[tmp["bucket"] == tmp["bucket"].min(), target_col].mean()
         ls_rows.append({"date": date, "long_short": high - low})
     ls = pd.DataFrame(ls_rows).sort_values("date")
     if not ls.empty:
@@ -1311,19 +1399,24 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
             fig.savefig(dest, dpi=180)
         plt.close(fig)
 
-    metrics: dict[str, Any] = {"regression_months": int(len(regs)), "topic_columns": topic_cols}
+    metrics: dict[str, Any] = {
+        "regression_months": int(len(regs)),
+        "topic_columns": topic_cols,
+        "return_target": target_col,
+    }
     metrics.update(_sample_and_topic_validation_tables(panel, topic_cols, out_dir))
-    metrics.update(_rank_ic_table(panel, topic_cols, out_dir))
-    metrics.update(_decile_spread_table(panel, topic_cols, out_dir, fig_dir, public_fig_dir))
+    metrics.update(_rank_ic_table(panel, topic_cols, out_dir, target_col))
+    metrics.update(_decile_spread_table(panel, topic_cols, out_dir, fig_dir, public_fig_dir, target_col))
+    metrics.update(_factor_adjusted_long_short(root, ls, out_dir, lead))
     metrics.update(_event_month_response(root, panel, topic_cols, out_dir))
-    metrics.update(_robustness_summary(panel, topic_cols, out_dir))
+    metrics.update(_robustness_summary(panel, topic_cols, out_dir, target_col))
     try:
         from sklearn.linear_model import ElasticNetCV
         from sklearn.metrics import r2_score
         from sklearn.model_selection import TimeSeriesSplit
 
         model_frame = (
-            panel[["date", "ret_fwd_1m", *xcols]]
+            panel[["date", target_col, *xcols]]
             .replace([np.inf, -np.inf], np.nan)
             .dropna()
             .sort_values("date")
@@ -1341,9 +1434,9 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
                 max_iter=5000,
                 n_jobs=1,
             )
-            model.fit(train[xcols], train["ret_fwd_1m"])
+            model.fit(train[xcols], train[target_col])
             pred = model.predict(test[xcols])
-            metrics["elastic_net_oos_r2"] = float(r2_score(test["ret_fwd_1m"], pred))
+            metrics["elastic_net_oos_r2"] = float(r2_score(test[target_col], pred))
             metrics["elastic_net_rows"] = int(len(model_frame))
     except Exception as exc:
         metrics["elastic_net_error"] = type(exc).__name__
@@ -1353,7 +1446,7 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
         from sklearn.metrics import r2_score
 
         lgb_frame = (
-            panel[["date", "ret_fwd_1m", *xcols]]
+            panel[["date", target_col, *xcols]]
             .replace([np.inf, -np.inf], np.nan)
             .dropna()
             .sort_values("date")
@@ -1375,9 +1468,9 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
                 n_jobs=4,
                 verbosity=-1,
             )
-            lgbm.fit(train[xcols], train["ret_fwd_1m"])
+            lgbm.fit(train[xcols], train[target_col])
             pred = lgbm.predict(test[xcols])
-            metrics["lightgbm_oos_r2"] = float(r2_score(test["ret_fwd_1m"], pred))
+            metrics["lightgbm_oos_r2"] = float(r2_score(test[target_col], pred))
             metrics["lightgbm_rows"] = int(len(lgb_frame))
             importance = pd.DataFrame(
                 {"feature": xcols, "importance": lgbm.feature_importances_.astype(float)}
@@ -1393,7 +1486,7 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
 
         torch.manual_seed(1378)
         gpu_frame = (
-            panel[["date", "ret_fwd_1m", *xcols]]
+            panel[["date", target_col, *xcols]]
             .replace([np.inf, -np.inf], np.nan)
             .dropna()
             .sort_values("date")
@@ -1405,9 +1498,9 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
             train = gpu_frame.iloc[:split]
             test = gpu_frame.iloc[split:]
             x_train = train[xcols].to_numpy(np.float32)
-            y_train = train["ret_fwd_1m"].to_numpy(np.float32).reshape(-1, 1)
+            y_train = train[target_col].to_numpy(np.float32).reshape(-1, 1)
             x_test = test[xcols].to_numpy(np.float32)
-            y_test = test["ret_fwd_1m"].to_numpy(np.float32)
+            y_test = test[target_col].to_numpy(np.float32)
             mean = x_train.mean(axis=0, keepdims=True)
             std = x_train.std(axis=0, keepdims=True)
             std[std == 0] = 1.0
@@ -1683,6 +1776,14 @@ def full(run_id: str) -> dict[str, Any]:
     summary["macro_shock_rows"] = build_macro_shocks(
         settings.root,
         settings.root / "manifests" / "macro" / "macro_shocks.json",
+    )
+
+    logger.info("pull_french_factors")
+    summary["french_factor_rows"] = fetch_french_factors(
+        settings.sample_start,
+        settings.sample_end,
+        settings.root / "data" / "factors" / "french_factors_monthly.parquet",
+        settings.root / "manifests" / "factors" / "french_factors_monthly.json",
     )
 
     logger.info("build_monthly_panel")

@@ -25,10 +25,12 @@ public-safety checks. A partial run or one completed stage is not completion.
 | SEC Item 1A archive extraction, all years | `manifests/sec/item1a/<year>.json` for every year | Running |
 | Topic exposure matrix | `manifests/features/topic_scores/<year>.json` | Pending full Item 1A completion |
 | Macro series and shocks from FRED/BLS/BEA/EIA | `manifests/macro/*.json` | Implemented for current run, verify after full run |
+| Benchmark Fama-French factors | `manifests/factors/french_factors_monthly.json`, panel `factor_columns` | Pending full run factor pull |
 | Point-in-time monthly panel | `manifests/panel/monthly_panel.json` | Pending topic exposures |
 | Lagged Compustat controls and exposure-change variables | Panel manifest fields `accounting_controls` and `exposure_change_columns` | Pending panel |
 | Sample and topic-validation tables | `artifacts/tables/sample_counts_by_year.csv`, `topic_validation_summary.csv`, `topic_exposure_by_year.csv` | Pending panel |
 | Econometric tables and exposure-sorted figures | `manifests/results/econometrics_figures.json`, `artifacts/tables/`, `docs/figures/` | Pending panel |
+| Factor-adjusted portfolio alphas | `artifacts/tables/<topic>_factor_adjusted_long_short.csv` | Pending panel |
 | Rank-IC, decile spread, event-response, and robustness tables | `artifacts/tables/rank_ic_*`, `topic_decile_*`, `event_month_*`, `robustness_summary.csv` | Pending panel |
 | Predictive ML models | ElasticNet, optional LightGBM feature importance, and CUDA MLP metrics in results manifest | Pending panel |
 | GPU ML model run | Results manifest fields for CUDA device count and model artifact under ignored `artifacts/` | Pending panel |

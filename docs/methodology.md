@@ -9,7 +9,9 @@ Accounting controls are merged with a six-month availability lag from Compustat
 annual filing dates, then mapped through CCM link dates before they enter the
 monthly return-prediction panel. The panel also records month-to-month changes in
 each active topic exposure so 10-Q updates can be tested separately from exposure
-levels.
+levels. Fama-French factors are pulled from the Kenneth French Data Library and
+merged at month end so predictive tests can use excess returns and factor-adjusted
+portfolio alphas.
 
 The first implementation uses a transparent seed-taxonomy scorer. Embedding-based
 extensions are isolated behind the same topic-score interface so they can be added
