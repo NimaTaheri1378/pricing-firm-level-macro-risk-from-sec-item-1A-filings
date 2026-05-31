@@ -12,7 +12,8 @@ Expected public-safe outputs:
 - Event-month and sparse daily event-window response summaries around large macro shocks.
 - Factor-adjusted long-short alpha summaries using public benchmark factors.
 - Topic-managed latent-factor diagnostics and filing-embedding PCA samples.
-- Topic-year heatmaps for aggregate disclosure intensity.
+- Topic-year and industry-topic heatmaps for aggregate disclosure intensity.
+- Sample coverage, rolling rank-IC, topic co-occurrence, and data-to-signal figures.
 - ElasticNet, optional LightGBM, and CUDA MLP predictive-performance summaries.
 - Robustness tables that do not reveal restricted raw data.
 

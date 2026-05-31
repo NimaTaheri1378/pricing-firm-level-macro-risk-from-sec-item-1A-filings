@@ -55,6 +55,12 @@ PyTorch MLP when GPUs are visible. On a two-GPU Amarel allocation the PyTorch
 model uses `DataParallel` and records the CUDA device count in the ignored
 results manifest.
 
+The scripted figure pack includes sample coverage, aggregate topic exposure,
+topic-year and industry-topic heatmaps, filing-embedding PCA, rolling rank IC,
+long-short return paths, topic co-occurrence, daily event response, latent topic
+factor diagnostics, LightGBM feature importance when available, and a
+data-to-signal pipeline diagram.
+
 The monthly panel also carries filing-driven exposure changes, lagged Compustat
 controls such as book-to-market, profitability, investment, and leverage using a
 six-month accounting availability lag, and Fama-French factor data for excess

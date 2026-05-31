@@ -14,6 +14,7 @@ import numpy as np
 import pandas as pd
 import requests
 import yaml
+from matplotlib.patches import FancyArrowPatch, FancyBboxPatch
 
 from . import __version__
 from .audit import scan_tracked_files
@@ -2279,6 +2280,305 @@ def _topic_year_heatmap(
     }
 
 
+def _sample_coverage_figure(
+    panel: pd.DataFrame,
+    topic_cols: list[str],
+    out_dir: Path,
+    fig_dir: Path,
+    public_fig_dir: Path,
+) -> dict[str, Any]:
+    if "date" not in panel.columns:
+        return {"sample_coverage_years": 0}
+    work = panel.copy()
+    work["year"] = pd.to_datetime(work["date"], errors="coerce").dt.year
+    work = work.dropna(subset=["year"])
+    if work.empty:
+        return {"sample_coverage_years": 0}
+    active = (
+        work[topic_cols].notna().any(axis=1)
+        if topic_cols
+        else pd.Series(False, index=work.index)
+    )
+    summary = (
+        work.assign(active_topic_exposure=active)
+        .groupby("year")
+        .agg(
+            panel_rows=("permno", "size"),
+            active_exposure_rows=("active_topic_exposure", "sum"),
+            permnos=("permno", "nunique"),
+        )
+        .reset_index()
+        .sort_values("year")
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary.to_csv(out_dir / "sample_coverage_by_year.csv", index=False)
+    fig, ax1 = plt.subplots(figsize=(11, 5.5))
+    ax1.bar(
+        summary["year"].astype(int).astype(str),
+        summary["active_exposure_rows"],
+        color="#4f7f83",
+        alpha=0.85,
+        label="Active exposure rows",
+    )
+    ax1.set_ylabel("Firm-month rows")
+    ax1.set_xlabel("Year")
+    ax1.tick_params(axis="x", rotation=45)
+    ax2 = ax1.twinx()
+    ax2.plot(
+        summary["year"].astype(int).astype(str),
+        summary["permnos"],
+        color="#8f3f2f",
+        marker="o",
+        linewidth=1.8,
+        label="Unique PERMNOs",
+    )
+    ax2.set_ylabel("Unique PERMNOs")
+    ax1.set_title("Sample Coverage and Active Filing Exposure by Year")
+    ax1.grid(axis="y", alpha=0.25)
+    handles1, labels1 = ax1.get_legend_handles_labels()
+    handles2, labels2 = ax2.get_legend_handles_labels()
+    ax1.legend(handles1 + handles2, labels1 + labels2, loc="upper left")
+    fig.tight_layout()
+    for dest in [fig_dir / "sample_coverage_by_year.png", public_fig_dir / "sample_coverage_by_year.png"]:
+        fig.savefig(dest, dpi=180)
+    plt.close(fig)
+    return {
+        "sample_coverage_years": int(len(summary)),
+        "sample_coverage_rows": int(summary["panel_rows"].sum()),
+        "sample_coverage_active_rows": int(summary["active_exposure_rows"].sum()),
+    }
+
+
+def _industry_topic_heatmap(
+    panel: pd.DataFrame,
+    topic_cols: list[str],
+    out_dir: Path,
+    fig_dir: Path,
+    public_fig_dir: Path,
+) -> dict[str, Any]:
+    industry_col = next((col for col in ["sic", "siccd"] if col in panel.columns), None)
+    if not topic_cols or industry_col is None or "date" not in panel.columns:
+        return {"industry_topic_rows": 0}
+    work = panel[["date", industry_col, *topic_cols]].copy()
+    work["year"] = pd.to_datetime(work["date"], errors="coerce").dt.year
+    work["industry2"] = work[industry_col].astype(str).str.extract(r"(\d{2})")[0]
+    work = work.dropna(subset=["year", "industry2"])
+    if work.empty:
+        return {"industry_topic_rows": 0}
+    melted = work.melt(
+        id_vars=["year", "industry2"],
+        value_vars=topic_cols,
+        var_name="topic",
+        value_name="exposure",
+    ).dropna(subset=["exposure"])
+    if melted.empty:
+        return {"industry_topic_rows": 0}
+    summary = (
+        melted.groupby(["year", "industry2", "topic"])["exposure"]
+        .mean()
+        .reset_index()
+        .sort_values(["year", "industry2", "topic"])
+    )
+    out_dir.mkdir(parents=True, exist_ok=True)
+    summary.to_csv(out_dir / "topic_industry_year.csv", index=False)
+    top_industries = (
+        melted.groupby("industry2").size().sort_values(ascending=False).head(12).index.tolist()
+    )
+    top_topics = (
+        melted.groupby("topic")["exposure"].mean().sort_values(ascending=False).head(10).index.tolist()
+    )
+    heat = (
+        melted[melted["industry2"].isin(top_industries) & melted["topic"].isin(top_topics)]
+        .groupby(["industry2", "topic"])["exposure"]
+        .mean()
+        .unstack("topic")
+        .reindex(index=top_industries, columns=top_topics)
+    )
+    if heat.empty:
+        return {"industry_topic_rows": int(len(summary)), "industry_topic_fig_rows": 0}
+    cmap = LinearSegmentedColormap.from_list("industry_topic_heat", ["#f2f0ea", "#80a896", "#283f5f"])
+    fig, ax = plt.subplots(figsize=(11, max(4.5, 0.38 * len(heat))))
+    image = ax.imshow(heat.to_numpy(), aspect="auto", cmap=cmap)
+    ax.set_title("Mean Topic Exposure by Two-Digit SIC Industry")
+    ax.set_xlabel("Topic")
+    ax.set_ylabel("Two-digit SIC")
+    ax.set_xticks(range(len(heat.columns)))
+    ax.set_xticklabels([str(topic) for topic in heat.columns], rotation=45, ha="right")
+    ax.set_yticks(range(len(heat.index)))
+    ax.set_yticklabels([str(industry) for industry in heat.index])
+    fig.colorbar(image, ax=ax, label="Mean exposure")
+    fig.tight_layout()
+    for dest in [fig_dir / "industry_topic_heatmap.png", public_fig_dir / "industry_topic_heatmap.png"]:
+        fig.savefig(dest, dpi=180)
+    plt.close(fig)
+    return {
+        "industry_topic_rows": int(len(summary)),
+        "industry_topic_industries": int(summary["industry2"].nunique()),
+        "industry_topic_topics": int(summary["topic"].nunique()),
+    }
+
+
+def _rolling_rank_ic_figure(
+    panel: pd.DataFrame,
+    topic_cols: list[str],
+    target_col: str,
+    out_dir: Path,
+    fig_dir: Path,
+    public_fig_dir: Path,
+) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    if not topic_cols or target_col not in panel.columns:
+        return {"rolling_rank_ic_months": 0}
+    for date, group in panel.dropna(subset=[target_col]).groupby("date"):
+        topic_ics = []
+        for topic in topic_cols:
+            g = group[[topic, target_col]].replace([np.inf, -np.inf], np.nan).dropna()
+            if len(g) < 50 or g[topic].nunique() < 5:
+                continue
+            topic_ics.append(float(g[topic].rank().corr(g[target_col].rank())))
+        if topic_ics:
+            rows.append({"date": date, "mean_rank_ic": float(np.nanmean(topic_ics)), "topics": len(topic_ics)})
+    table = pd.DataFrame(rows).sort_values("date") if rows else pd.DataFrame()
+    if table.empty:
+        return {"rolling_rank_ic_months": 0}
+    table["rolling_12m_mean_rank_ic"] = table["mean_rank_ic"].rolling(12, min_periods=6).mean()
+    table.to_csv(out_dir / "rolling_rank_ic_mean.csv", index=False)
+    fig, ax = plt.subplots(figsize=(10, 5))
+    ax.axhline(0, color="#404040", linewidth=0.8, alpha=0.6)
+    ax.plot(table["date"], table["mean_rank_ic"], color="#9a9a9a", linewidth=0.8, alpha=0.55, label="Monthly mean")
+    ax.plot(
+        table["date"],
+        table["rolling_12m_mean_rank_ic"],
+        color="#2f6f73",
+        linewidth=2.0,
+        label="12-month rolling mean",
+    )
+    ax.set_title("Rolling Topic Rank Information Coefficient")
+    ax.set_ylabel("Rank IC")
+    ax.grid(alpha=0.25)
+    ax.legend()
+    fig.tight_layout()
+    for dest in [fig_dir / "rolling_rank_ic.png", public_fig_dir / "rolling_rank_ic.png"]:
+        fig.savefig(dest, dpi=180)
+    plt.close(fig)
+    return {"rolling_rank_ic_months": int(len(table))}
+
+
+def _topic_cooccurrence_figure(
+    panel: pd.DataFrame,
+    topic_cols: list[str],
+    out_dir: Path,
+    fig_dir: Path,
+    public_fig_dir: Path,
+) -> dict[str, Any]:
+    if len(topic_cols) < 3:
+        return {"topic_cooccurrence_topics": 0}
+    values = panel[topic_cols].replace([np.inf, -np.inf], np.nan)
+    means = values.mean().sort_values(ascending=False)
+    selected = means.head(min(12, len(means))).index.tolist()
+    corr = values[selected].corr().fillna(0)
+    corr.to_csv(out_dir / "topic_cooccurrence_correlations.csv")
+    n = len(selected)
+    angles = np.linspace(0, 2 * np.pi, n, endpoint=False)
+    positions = {topic: (np.cos(angle), np.sin(angle)) for topic, angle in zip(selected, angles)}
+    edges: list[tuple[str, str, float]] = []
+    for i, topic_a in enumerate(selected):
+        for topic_b in selected[i + 1 :]:
+            weight = float(corr.loc[topic_a, topic_b])
+            if weight > 0:
+                edges.append((topic_a, topic_b, weight))
+    edges = sorted(edges, key=lambda item: item[2], reverse=True)[: min(20, len(edges))]
+    fig, ax = plt.subplots(figsize=(8.5, 8.5))
+    ax.set_title("Topic Co-Occurrence Network")
+    for topic_a, topic_b, weight in edges:
+        x1, y1 = positions[topic_a]
+        x2, y2 = positions[topic_b]
+        ax.plot([x1, x2], [y1, y2], color="#7f8f95", linewidth=0.6 + 3.2 * weight, alpha=0.35)
+    sizes = 650 * (means[selected] / max(float(means[selected].max()), 1e-12)).clip(lower=0.15)
+    for topic, size in sizes.items():
+        x, y = positions[topic]
+        ax.scatter([x], [y], s=float(size), color="#2f6f73", edgecolor="white", linewidth=1.2, zorder=3)
+        ax.text(x * 1.18, y * 1.18, topic.replace("_", " "), ha="center", va="center", fontsize=9)
+    ax.set_axis_off()
+    ax.set_aspect("equal")
+    fig.tight_layout()
+    for dest in [fig_dir / "topic_cooccurrence_network.png", public_fig_dir / "topic_cooccurrence_network.png"]:
+        fig.savefig(dest, dpi=180)
+    plt.close(fig)
+    return {"topic_cooccurrence_topics": int(n), "topic_cooccurrence_edges": int(len(edges))}
+
+
+def _data_to_signal_diagram(fig_dir: Path, public_fig_dir: Path) -> dict[str, Any]:
+    boxes = [
+        ("SEC Item 1A\n10-K / 10-Q", 0.05, 0.66),
+        ("WRDS CRSP,\nCCM, Compustat", 0.05, 0.38),
+        ("FRED / ALFRED,\nBLS, BEA, EIA", 0.05, 0.10),
+        ("Embedding\nTopic Exposures", 0.37, 0.66),
+        ("Point-in-Time\nPanel", 0.64, 0.50),
+        ("Pricing Tests,\nGPU ML, Figures", 0.82, 0.50),
+    ]
+    arrows = [
+        ((0.25, 0.75), (0.37, 0.75)),
+        ((0.25, 0.47), (0.64, 0.56)),
+        ((0.25, 0.19), (0.64, 0.47)),
+        ((0.57, 0.75), (0.64, 0.58)),
+        ((0.78, 0.56), (0.82, 0.56)),
+    ]
+    fig, ax = plt.subplots(figsize=(11, 4.8))
+    ax.set_axis_off()
+    for label, x, y in boxes:
+        patch = FancyBboxPatch(
+            (x, y),
+            0.16,
+            0.16,
+            boxstyle="round,pad=0.018,rounding_size=0.02",
+            linewidth=1.1,
+            edgecolor="#314452",
+            facecolor="#f4f1ea",
+        )
+        ax.add_patch(patch)
+        ax.text(x + 0.08, y + 0.08, label, ha="center", va="center", fontsize=10, color="#1d2b34")
+    for start, end in arrows:
+        ax.add_patch(
+            FancyArrowPatch(
+                start,
+                end,
+                arrowstyle="-|>",
+                mutation_scale=14,
+                linewidth=1.4,
+                color="#597c80",
+            )
+        )
+    ax.text(0.5, 0.96, "Disclosure-to-Signal Research Pipeline", ha="center", va="center", fontsize=14)
+    ax.set_xlim(0, 1)
+    ax.set_ylim(0, 1)
+    fig.tight_layout()
+    for dest in [fig_dir / "data_to_signal_pipeline.png", public_fig_dir / "data_to_signal_pipeline.png"]:
+        fig.savefig(dest, dpi=180)
+    plt.close(fig)
+    return {"data_to_signal_diagram": 1}
+
+
+def _lightgbm_importance_figure(
+    importance: pd.DataFrame,
+    fig_dir: Path,
+    public_fig_dir: Path,
+) -> dict[str, Any]:
+    if importance.empty or not {"feature", "importance"}.issubset(importance.columns):
+        return {"lightgbm_importance_features": 0}
+    top = importance.sort_values("importance", ascending=False).head(20).sort_values("importance")
+    fig, ax = plt.subplots(figsize=(9, max(4.5, 0.28 * len(top))))
+    ax.barh(top["feature"], top["importance"], color="#385f71")
+    ax.set_title("LightGBM Predictive Feature Importance")
+    ax.set_xlabel("Split importance")
+    ax.grid(axis="x", alpha=0.25)
+    fig.tight_layout()
+    for dest in [fig_dir / "lightgbm_feature_importance.png", public_fig_dir / "lightgbm_feature_importance.png"]:
+        fig.savefig(dest, dpi=180)
+    plt.close(fig)
+    return {"lightgbm_importance_features": int(len(top))}
+
+
 def _econometrics_and_figures(root: Path) -> dict[str, Any]:
     panel_path = root / "data" / "panel" / "monthly_panel.parquet"
     if not panel_path.exists():
@@ -2395,10 +2695,15 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
         "control_columns": control_cols,
     }
     metrics.update(_sample_and_topic_validation_tables(panel, topic_cols, out_dir))
+    metrics.update(_sample_coverage_figure(panel, topic_cols, out_dir, fig_dir, public_fig_dir))
     metrics.update(_topic_year_heatmap(panel, topic_cols, fig_dir, public_fig_dir))
+    metrics.update(_industry_topic_heatmap(panel, topic_cols, out_dir, fig_dir, public_fig_dir))
     metrics.update(_embedding_pca_figure(root, out_dir, fig_dir, public_fig_dir))
+    metrics.update(_rolling_rank_ic_figure(panel, topic_cols, target_col, out_dir, fig_dir, public_fig_dir))
     metrics.update(_rank_ic_table(panel, topic_cols, out_dir, target_col))
     metrics.update(_decile_spread_table(panel, topic_cols, out_dir, fig_dir, public_fig_dir, target_col))
+    metrics.update(_topic_cooccurrence_figure(panel, topic_cols, out_dir, fig_dir, public_fig_dir))
+    metrics.update(_data_to_signal_diagram(fig_dir, public_fig_dir))
     target_col_3m = (
         "ret_fwd_excess_3m"
         if "ret_fwd_excess_3m" in panel.columns and panel["ret_fwd_excess_3m"].notna().any()
@@ -2508,6 +2813,7 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
                 {"feature": xcols, "importance": lgbm.feature_importances_.astype(float)}
             ).sort_values("importance", ascending=False)
             importance.to_csv(out_dir / "lightgbm_feature_importance.csv", index=False)
+            metrics.update(_lightgbm_importance_figure(importance, fig_dir, public_fig_dir))
     except Exception as exc:
         metrics["lightgbm_error"] = type(exc).__name__
 

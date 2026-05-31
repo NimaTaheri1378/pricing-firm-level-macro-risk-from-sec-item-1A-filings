@@ -9,19 +9,25 @@ from sec_risk_pricing.pipeline import (
     _build_monthly_panel,
     _collapse_date_ranges,
     _daily_event_study_tables,
+    _data_to_signal_diagram,
     _embedding_pca_figure,
     _effective_date_from_record,
     _event_month_response,
     _figure_quality_checks,
     _future_compound_return,
+    _industry_topic_heatmap,
+    _lightgbm_importance_figure,
     _parquet_tree,
+    _rolling_rank_ic_figure,
+    _sample_coverage_figure,
     _score_topic_record,
     _sec_item1a_pull,
     _shock_topic,
     _to_naive_date,
+    _topic_cooccurrence_figure,
     _topic_exposure_build,
-    _topic_year_heatmap,
     _topic_managed_factor_discovery,
+    _topic_year_heatmap,
 )
 
 
@@ -419,6 +425,66 @@ def test_embedding_pca_and_topic_heatmap_write_public_figures(tmp_path: Path):
     assert (out_dir / "filing_embedding_pca_sample.csv").exists()
     assert (public_fig_dir / "filing_embedding_pca.png").exists()
     assert (public_fig_dir / "topic_year_heatmap.png").exists()
+
+
+def test_proposal_grade_visual_pack_writes_public_figures(tmp_path: Path):
+    rows = []
+    dates = [pd.Timestamp("2020-01-31") + pd.offsets.MonthEnd(i) for i in range(8)]
+    for month_idx, date in enumerate(dates):
+        for firm_idx in range(80):
+            exposure = firm_idx / 79
+            rows.append(
+                {
+                    "date": date,
+                    "permno": 10000 + firm_idx,
+                    "sic": f"{20 + firm_idx % 8}00",
+                    "inflation": exposure,
+                    "rates": 1.0 - exposure,
+                    "energy": 0.4 + 0.1 * ((firm_idx + month_idx) % 3),
+                    "ret_fwd_1m": 0.01 * exposure + 0.001 * month_idx,
+                }
+            )
+    panel = pd.DataFrame(rows)
+    out_dir = tmp_path / "artifacts" / "tables"
+    fig_dir = tmp_path / "artifacts" / "figures"
+    public_fig_dir = tmp_path / "docs" / "figures"
+    out_dir.mkdir(parents=True)
+    fig_dir.mkdir(parents=True)
+    public_fig_dir.mkdir(parents=True)
+    topics = ["inflation", "rates", "energy"]
+
+    sample_metrics = _sample_coverage_figure(panel, topics, out_dir, fig_dir, public_fig_dir)
+    industry_metrics = _industry_topic_heatmap(panel, topics, out_dir, fig_dir, public_fig_dir)
+    rolling_metrics = _rolling_rank_ic_figure(
+        panel, topics, "ret_fwd_1m", out_dir, fig_dir, public_fig_dir
+    )
+    network_metrics = _topic_cooccurrence_figure(panel, topics, out_dir, fig_dir, public_fig_dir)
+    diagram_metrics = _data_to_signal_diagram(fig_dir, public_fig_dir)
+    importance_metrics = _lightgbm_importance_figure(
+        pd.DataFrame(
+            {
+                "feature": ["inflation", "rates", "energy"],
+                "importance": [10.0, 3.0, 5.0],
+            }
+        ),
+        fig_dir,
+        public_fig_dir,
+    )
+
+    assert sample_metrics["sample_coverage_years"] == 1
+    assert industry_metrics["industry_topic_rows"] > 0
+    assert rolling_metrics["rolling_rank_ic_months"] == 8
+    assert network_metrics["topic_cooccurrence_topics"] == 3
+    assert diagram_metrics["data_to_signal_diagram"] == 1
+    assert importance_metrics["lightgbm_importance_features"] == 3
+    assert (out_dir / "topic_industry_year.csv").exists()
+    assert (out_dir / "rolling_rank_ic_mean.csv").exists()
+    assert (public_fig_dir / "sample_coverage_by_year.png").exists()
+    assert (public_fig_dir / "industry_topic_heatmap.png").exists()
+    assert (public_fig_dir / "rolling_rank_ic.png").exists()
+    assert (public_fig_dir / "topic_cooccurrence_network.png").exists()
+    assert (public_fig_dir / "data_to_signal_pipeline.png").exists()
+    assert (public_fig_dir / "lightgbm_feature_importance.png").exists()
 
 
 def test_event_month_response_writes_topic_event_tables(tmp_path: Path):

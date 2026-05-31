@@ -32,3 +32,9 @@ one-month and three-month forward return horizons, plus CRSP-derived momentum,
 turnover, and illiquidity controls when the needed fields are available. After
 forming topic-managed long-short portfolios, the results stage runs a compact
 latent factor diagnostic with PCA/SVD loadings and factor-score series.
+
+The public figure pack is generated from scripts rather than notebooks. It covers
+sample coverage, aggregate topic trends, topic-year and industry-topic heatmaps,
+filing-embedding PCA, rolling rank IC, co-occurrence, event responses, latent
+topic factors, the data-to-signal diagram, and model feature importance when the
+LightGBM stage succeeds.
