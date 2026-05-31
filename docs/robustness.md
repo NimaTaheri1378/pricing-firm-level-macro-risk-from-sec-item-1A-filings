@@ -10,4 +10,7 @@ Planned robustness checks:
 - Future-filing placebo tests.
 - Shuffled-topic placebo tests.
 - Alternative factor benchmarks.
+- Daily event-window thresholds and post-event horizons.
+- SEC archive fetch-error coverage by year.
+- Acceptance-date versus filing-date activation sensitivity.
 - Sensitivity to CRSP format changes.

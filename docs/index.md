@@ -8,8 +8,9 @@ extracts, API logs, and private manifests remain outside git.
 1. Discover WRDS schemas and freeze a schema map.
 2. Pull CRSP, Compustat, CCM, macro, and SEC filing metadata with manifests.
 3. Parse Item 1A text and construct firm-topic exposure histories.
-4. Build point-in-time monthly and event panels.
-5. Estimate econometric benchmarks, ML challengers, and publication figures.
+4. Build point-in-time monthly panels and sparse daily event-window panels.
+5. Estimate econometric benchmarks, factor-adjusted tests, ML challengers, and
+   publication figures.
 
 ## Reproducibility
 

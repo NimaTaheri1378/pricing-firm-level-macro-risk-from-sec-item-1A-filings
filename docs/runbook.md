@@ -35,6 +35,15 @@ cat manifests/sec/submissions_metadata.progress.json
 find manifests -type f | sort
 ```
 
+For the SEC archive stage, final yearly manifests are authoritative. Stale
+`*.progress.json` files can remain after a final `<year>.json` is written. Check
+that each final manifest reports zero `missing_unique_accessions`; any
+`fetch_error_count` should be summarized before empirical interpretation.
+
+For downstream stages, verify the feature, panel, factor, result, and figure
+manifests before reading tables. If a run is interrupted, keep completed shards
+and rebuild only missing or failed shards.
+
 ## Public Release Checklist
 
 Before any push:

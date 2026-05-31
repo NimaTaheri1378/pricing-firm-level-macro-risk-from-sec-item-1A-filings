@@ -7,5 +7,13 @@ Expected public-safe outputs:
 
 - Sample construction summaries without raw observations.
 - Aggregate topic-exposure figures.
-- Regression and predictive-performance summaries.
+- Monthly Fama-MacBeth coefficient summaries and exposure-sorted return spreads.
+- Rank information coefficients and topic-decile spread diagnostics.
+- Event-month and sparse daily event-window response summaries around large macro shocks.
+- Factor-adjusted long-short alpha summaries using public benchmark factors.
+- ElasticNet, optional LightGBM, and CUDA MLP predictive-performance summaries.
 - Robustness tables that do not reveal restricted raw data.
+
+No empirical claim should be added to this page until the corresponding manifest,
+table, and figure have been regenerated from the full run and checked for public
+safety.
