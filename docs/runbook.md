@@ -1,0 +1,48 @@
+# Runbook
+
+This runbook is public-safe. It describes commands and checks without including
+credentials, private paths beyond the approved project workspace, or restricted data.
+
+## Amarel Execution
+
+Use the approved allocation and scratch project directory only:
+
+```bash
+cd "/scratch/nt612/Github/Pricing Firm-Level Macro Risk from SEC Item 1A Filings"
+srun --jobid=5752767 --overlap --pty bash -i
+```
+
+Smoke check:
+
+```bash
+./scripts/run_amarel_smoke.sh smoke_$(date +%Y%m%d_%H%M%S)
+```
+
+Full run:
+
+```bash
+nohup srun --jobid=5752767 --overlap --nodes=1 --ntasks=1 --cpus-per-task=32 --mem=180G \
+  bash -lc './scripts/run_amarel_full.sh full_$(date +%Y%m%d_%H%M%S)' \
+  > logs/runs/full_driver.out 2> logs/runs/full_driver.err &
+```
+
+## Monitoring
+
+```bash
+squeue -j 5752767
+tail -n 80 logs/runs/<run_id>/full.log
+cat manifests/sec/submissions_metadata.progress.json
+find manifests -type f | sort
+```
+
+## Public Release Checklist
+
+Before any push:
+
+```bash
+sec-risk audit-public
+git status --short --ignored
+```
+
+Confirm that `.env`, logs, manifests, raw data, private artifacts, and caches are ignored.
+Do not commit or publish raw WRDS/vendor extracts.
