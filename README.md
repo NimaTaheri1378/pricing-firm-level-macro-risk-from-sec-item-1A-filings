@@ -82,6 +82,7 @@ folders are not staged.
 - `src/sec_risk_pricing/`: pipeline package and CLI.
 - `configs/`: sample windows, topic taxonomy, and runtime defaults.
 - `scripts/`: Amarel entrypoints that attach to the approved allocation.
+- `demo/` and `notebooks/public_demo.ipynb`: synthetic public demo assets.
 - `docs/`: public-safe documentation pages.
 - `tests/`: parser, topic, audit, and pipeline-helper smoke tests.
 
