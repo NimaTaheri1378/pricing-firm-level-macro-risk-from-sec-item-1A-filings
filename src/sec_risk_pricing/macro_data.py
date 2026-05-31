@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any
@@ -10,7 +11,7 @@ import pandas as pd
 import requests
 
 from .config import load_dotenv
-from .manifest import write_manifest
+from .manifest import read_json, write_manifest
 
 
 def _get_json(
@@ -44,6 +45,10 @@ def _bea_api_error(payload: dict[str, Any]) -> dict[str, Any] | None:
     if isinstance(results, dict) and results.get("Error"):
         return results["Error"]
     return None
+
+
+def _safe_series_id(series_id: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "_", series_id)
 
 
 def api_smoke(manifest_path: Path) -> dict[str, Any]:
@@ -149,28 +154,78 @@ def fetch_fred_series(series: list[str], start: str, end: str, out_path: Path, m
     key = os.environ.get("FRED_API_KEY")
     if not key:
         raise RuntimeError("FRED_API_KEY is required for FRED pulls")
+    existing = read_json(manifest_path)
+    if existing.get("status") == "success" and existing.get("series") == series and out_path.exists():
+        return int(existing.get("rows", 0))
+
+    cache_dir = out_path.parent / "fred_series"
+    manifest_dir = manifest_path.parent / "fred_series"
     frames: list[pd.DataFrame] = []
+    failed_series: list[str] = []
     for sid in series:
-        payload = _get_json(
-            "https://api.stlouisfed.org/fred/series/observations",
-            params={
-                "series_id": sid,
-                "api_key": key,
-                "file_type": "json",
-                "observation_start": start,
-                "observation_end": end,
-            },
-            retries=6,
-        )
-        frame = pd.DataFrame(payload.get("observations", []))
+        part_name = f"{_safe_series_id(sid)}.parquet"
+        part_path = cache_dir / part_name
+        part_manifest = manifest_dir / f"{_safe_series_id(sid)}.json"
+        part_status = read_json(part_manifest)
+        if part_status.get("status") == "success" and part_path.exists():
+            try:
+                frames.append(pd.read_parquet(part_path))
+                continue
+            except Exception:
+                pass
+        try:
+            payload = _get_json(
+                "https://api.stlouisfed.org/fred/series/observations",
+                params={
+                    "series_id": sid,
+                    "api_key": key,
+                    "file_type": "json",
+                    "observation_start": start,
+                    "observation_end": end,
+                },
+                retries=6,
+            )
+            frame = pd.DataFrame(payload.get("observations", []))
+        except Exception as exc:
+            failed_series.append(sid)
+            write_manifest(
+                part_manifest,
+                "failed",
+                series_id=sid,
+                error_type=type(exc).__name__,
+                error=str(exc)[:200],
+            )
+            time.sleep(1.0)
+            continue
         if not frame.empty:
             frame["series_id"] = sid
-            frames.append(frame)
-        time.sleep(0.25)
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp = part_path.with_suffix(part_path.suffix + ".tmp")
+        frame.to_parquet(tmp, index=False)
+        os.replace(tmp, part_path)
+        write_manifest(
+            part_manifest,
+            "success",
+            rows=int(len(frame)),
+            series_id=sid,
+            output=str(part_path),
+        )
+        frames.append(frame)
+        time.sleep(0.5)
     data = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    data.to_parquet(out_path, index=False)
-    write_manifest(manifest_path, "success", rows=int(len(data)), series=series, output=str(out_path))
+    tmp = out_path.with_suffix(out_path.suffix + ".tmp")
+    data.to_parquet(tmp, index=False)
+    os.replace(tmp, out_path)
+    status = "success" if not failed_series else ("partial" if not data.empty else "failed")
+    write_manifest(
+        manifest_path,
+        status,
+        rows=int(len(data)),
+        series=series,
+        failed_series=failed_series,
+        output=str(out_path),
+    )
     return int(len(data))
 
 
