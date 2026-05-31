@@ -649,19 +649,51 @@ def _sec_item1a_pull(root: Path, delay_seconds: float, workers: int = 4) -> dict
         if wait:
             time.sleep(wait)
 
+    def failed_row(record: dict[str, Any], exc: Exception, status_code: int | None = None) -> dict[str, Any]:
+        return {
+            "cik": str(record["cik"]).zfill(10),
+            "accession": record["accession"],
+            "form": record["form"],
+            "filing_date": record["filing_date"].date().isoformat(),
+            "acceptance_datetime": record["acceptance_datetime"],
+            "primary_document": record["primary_document"],
+            "item_1a_text": "",
+            "item_1a_chars": 0,
+            "fetch_error_type": type(exc).__name__,
+            "fetch_status_code": status_code,
+        }
+
     def fetch_one(record: dict[str, Any]) -> dict[str, Any] | None:
-        wait_for_slot()
-        session = getattr(thread_local, "session", None)
-        if session is None:
-            session = requests.Session()
-            thread_local.session = session
-        html = fetch_archive_document(
-            record["cik"],
-            record["accession"],
-            record["primary_document"],
-            session=session,
-        )
-        text = extract_item_1a(html_to_text(html))
+        for attempt in range(3):
+            wait_for_slot()
+            session = getattr(thread_local, "session", None)
+            if session is None:
+                session = requests.Session()
+                thread_local.session = session
+            try:
+                html = fetch_archive_document(
+                    record["cik"],
+                    record["accession"],
+                    record["primary_document"],
+                    session=session,
+                )
+                text = extract_item_1a(html_to_text(html))
+                break
+            except requests.HTTPError as exc:
+                code = exc.response.status_code if exc.response is not None else None
+                if code in {403, 429}:
+                    raise
+                if code and 500 <= code < 600 and attempt < 2:
+                    time.sleep(1.0 + attempt)
+                    continue
+                return failed_row(record, exc, status_code=code)
+            except requests.RequestException as exc:
+                if attempt < 2:
+                    time.sleep(1.0 + attempt)
+                    continue
+                return failed_row(record, exc)
+            except Exception as exc:
+                return failed_row(record, exc)
         return {
             "cik": str(record["cik"]).zfill(10),
             "accession": record["accession"],
@@ -677,16 +709,30 @@ def _sec_item1a_pull(root: Path, delay_seconds: float, workers: int = 4) -> dict
         out = root / "data" / "sec" / "item1a" / f"year={int(year)}" / "part.parquet"
         manifest = root / "manifests" / "sec" / "item1a" / f"{int(year)}.json"
         existing = read_json(manifest)
+        expected_accessions = {str(value) for value in group["accession"].dropna()}
         if existing.get("status") == "success" and out.exists():
-            rows_by_year[str(int(year))] = int(existing.get("rows", 0))
-            continue
+            try:
+                existing_frame = pd.read_parquet(out)
+                observed_accessions = {
+                    str(value) for value in existing_frame.get("accession", pd.Series(dtype=str)).dropna()
+                }
+                if not expected_accessions - observed_accessions:
+                    rows_by_year[str(int(year))] = int(existing.get("rows", 0))
+                    continue
+            except Exception:
+                pass
         rows: list[dict[str, Any]] = []
         partial = out.with_suffix(".partial.parquet")
-        if partial.exists():
+        resume_frames: list[pd.DataFrame] = []
+        for resume_path in [partial, out]:
+            if not resume_path.exists():
+                continue
             try:
-                rows.extend(pd.read_parquet(partial).to_dict("records"))
+                resume_frames.append(pd.read_parquet(resume_path))
             except Exception:
-                rows = []
+                continue
+        if resume_frames:
+            rows.extend(max(resume_frames, key=len).to_dict("records"))
         completed = {str(row.get("accession")) for row in rows if row.get("accession")}
         records = [
             {
@@ -711,7 +757,10 @@ def _sec_item1a_pull(root: Path, delay_seconds: float, workers: int = 4) -> dict
                     result = future.result()
                     if result is not None:
                         rows.append(result)
-                    failures = 0
+                    if result and result.get("fetch_error_type"):
+                        failures += 1
+                    else:
+                        failures = 0
                 except requests.HTTPError as exc:
                     code = exc.response.status_code if exc.response is not None else None
                     if code in {403, 429}:
@@ -724,6 +773,7 @@ def _sec_item1a_pull(root: Path, delay_seconds: float, workers: int = 4) -> dict
                         )
                         raise
                     failures += 1
+                    rows.append(failed_row(record, exc, status_code=code))
                     if failures >= 25:
                         write_manifest(
                             manifest,
@@ -736,6 +786,7 @@ def _sec_item1a_pull(root: Path, delay_seconds: float, workers: int = 4) -> dict
                         raise
                 except Exception:
                     failures += 1
+                    rows.append(failed_row(record, exc))
                     if failures >= 25:
                         write_manifest(
                             manifest,
@@ -766,11 +817,22 @@ def _sec_item1a_pull(root: Path, delay_seconds: float, workers: int = 4) -> dict
         frame = pd.DataFrame(rows)
         out.parent.mkdir(parents=True, exist_ok=True)
         frame.to_parquet(out, index=False)
+        observed_accessions = {
+            str(value) for value in frame.get("accession", pd.Series(dtype=str)).dropna()
+        }
+        missing_accessions = sorted(expected_accessions - observed_accessions)
+        error_count = (
+            int(frame["fetch_error_type"].notna().sum()) if "fetch_error_type" in frame.columns else 0
+        )
         write_manifest(
             manifest,
-            "success",
+            "success" if not missing_accessions else "partial",
             year=int(year),
             rows=int(len(frame)),
+            metadata_unique_accessions=int(len(expected_accessions)),
+            item1a_unique_accessions=int(len(observed_accessions)),
+            missing_unique_accessions=int(len(missing_accessions)),
+            fetch_error_count=error_count,
             output=str(out),
             workers=int(workers),
             delay_seconds=delay_seconds,

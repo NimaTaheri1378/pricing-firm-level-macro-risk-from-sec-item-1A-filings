@@ -2,7 +2,7 @@ from pathlib import Path
 
 import pandas as pd
 
-from sec_risk_pricing.manifest import read_json
+from sec_risk_pricing.manifest import read_json, write_manifest
 from sec_risk_pricing.pipeline import (
     _build_daily_event_panel,
     _build_monthly_panel,
@@ -13,6 +13,7 @@ from sec_risk_pricing.pipeline import (
     _future_compound_return,
     _parquet_tree,
     _score_topic_record,
+    _sec_item1a_pull,
     _shock_topic,
     _to_naive_date,
     _topic_exposure_build,
@@ -104,6 +105,73 @@ def test_topic_exposure_build_writes_manifest(tmp_path: Path):
     manifest = read_json(tmp_path / "manifests" / "features" / "topic_scores" / "2020.json")
     assert manifest["filings"] == 1
     assert manifest["workers"] == 1
+
+
+def test_sec_item1a_success_manifest_repairs_missing_accession(tmp_path: Path, monkeypatch):
+    meta_path = tmp_path / "data" / "sec" / "submissions_metadata.parquet"
+    meta_path.parent.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {
+                "cik": "0000000123",
+                "accession": "0000000123-20-000001",
+                "form": "10-K",
+                "filing_date": "2020-02-01",
+                "acceptance_datetime": "2020-02-01T12:00:00.000Z",
+                "primary_document": "a.htm",
+            },
+            {
+                "cik": "0000000123",
+                "accession": "0000000123-20-000002",
+                "form": "10-K",
+                "filing_date": "2020-02-02",
+                "acceptance_datetime": "2020-02-02T12:00:00.000Z",
+                "primary_document": "b.htm",
+            },
+        ]
+    ).to_parquet(meta_path, index=False)
+
+    existing = pd.DataFrame(
+        [
+            {
+                "cik": "0000000123",
+                "accession": "0000000123-20-000001",
+                "form": "10-K",
+                "filing_date": "2020-02-01",
+                "acceptance_datetime": "2020-02-01T12:00:00.000Z",
+                "primary_document": "a.htm",
+                "item_1a_text": "Existing risk text.",
+                "item_1a_chars": 19,
+            }
+        ]
+    )
+    out = tmp_path / "data" / "sec" / "item1a" / "year=2020" / "part.parquet"
+    out.parent.mkdir(parents=True)
+    existing.to_parquet(out, index=False)
+    existing.to_parquet(out.with_suffix(".partial.parquet"), index=False)
+    manifest = tmp_path / "manifests" / "sec" / "item1a" / "2020.json"
+    write_manifest(manifest, "success", rows=1)
+
+    calls: list[str] = []
+
+    def fake_fetch_archive_document(cik, accession, primary_document, session=None):
+        calls.append(accession)
+        return "ITEM 1A. Risk Factors. Newly repaired risk text. ITEM 1B."
+
+    monkeypatch.setattr(
+        "sec_risk_pricing.pipeline.fetch_archive_document",
+        fake_fetch_archive_document,
+    )
+
+    rows = _sec_item1a_pull(tmp_path, delay_seconds=0, workers=1)
+
+    repaired = pd.read_parquet(out)
+    final_manifest = read_json(manifest)
+    assert rows == {"2020": 2}
+    assert calls == ["0000000123-20-000002"]
+    assert repaired["accession"].nunique() == 2
+    assert final_manifest["missing_unique_accessions"] == 0
+    assert final_manifest["metadata_unique_accessions"] == 2
 
 
 def test_monthly_panel_uses_effective_dates_and_point_in_time_names(tmp_path: Path):
