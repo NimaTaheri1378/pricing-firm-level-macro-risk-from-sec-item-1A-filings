@@ -1936,6 +1936,107 @@ def _factor_adjusted_long_short(
     }
 
 
+def _topic_managed_factor_discovery(
+    panel: pd.DataFrame,
+    topic_cols: list[str],
+    out_dir: Path,
+    fig_dir: Path,
+    public_fig_dir: Path,
+    target_col: str,
+) -> dict[str, Any]:
+    rows: list[dict[str, Any]] = []
+    for date, group in panel.dropna(subset=[target_col]).groupby("date"):
+        for topic in topic_cols:
+            g = group[[topic, target_col]].replace([np.inf, -np.inf], np.nan).dropna()
+            if len(g) < 100 or g[topic].nunique() < 5:
+                continue
+            try:
+                bucket = pd.qcut(g[topic], 5, labels=False, duplicates="drop")
+            except ValueError:
+                continue
+            tmp = g.assign(bucket=bucket)
+            high = tmp.loc[tmp["bucket"] == tmp["bucket"].max(), target_col].mean()
+            low = tmp.loc[tmp["bucket"] == tmp["bucket"].min(), target_col].mean()
+            rows.append({"date": date, "topic": topic, "long_short": high - low, "n": int(len(g))})
+    returns = pd.DataFrame(rows)
+    if returns.empty:
+        return {"topic_factor_rows": 0, "topic_factor_topics": 0}
+
+    returns = returns.sort_values(["topic", "date"])
+    returns.to_csv(out_dir / "topic_managed_portfolio_returns.csv", index=False)
+    summary = (
+        returns.groupby("topic")["long_short"]
+        .agg(["mean", "std", "count"])
+        .reset_index()
+        .rename(columns={"count": "months"})
+    )
+    safe_std = summary["std"].replace(0, np.nan)
+    summary["gross_sharpe_ann"] = summary["mean"] / safe_std * np.sqrt(12)
+    summary["t_stat_naive"] = summary["mean"] / (safe_std / np.sqrt(summary["months"]))
+    summary.to_csv(out_dir / "topic_managed_portfolio_summary.csv", index=False)
+
+    wide = returns.pivot(index="date", columns="topic", values="long_short").sort_index()
+    min_months = min(24, max(3, int(len(wide) * 0.25)))
+    valid_topics = [col for col in wide.columns if wide[col].notna().sum() >= min_months]
+    if len(valid_topics) < 2:
+        return {
+            "topic_factor_rows": int(len(returns)),
+            "topic_factor_topics": int(returns["topic"].nunique()),
+            "topic_factor_pca_topics": int(len(valid_topics)),
+        }
+
+    x = wide[valid_topics].copy()
+    x = x.fillna(x.mean()).fillna(0.0)
+    x = x - x.mean()
+    matrix = x.to_numpy(dtype=float)
+    _, singular_values, vt = np.linalg.svd(matrix, full_matrices=False)
+    factor_count = int(min(3, len(singular_values), len(valid_topics)))
+    scores = matrix @ vt[:factor_count].T
+    total_variance = float(np.sum(singular_values**2))
+    explained = (
+        (singular_values[:factor_count] ** 2) / total_variance
+        if total_variance > 0
+        else np.zeros(factor_count)
+    )
+
+    loading_rows = []
+    for factor_idx in range(factor_count):
+        for topic, loading in zip(valid_topics, vt[factor_idx]):
+            loading_rows.append(
+                {
+                    "factor": f"topic_factor_{factor_idx + 1}",
+                    "topic": topic,
+                    "loading": float(loading),
+                    "explained_variance_share": float(explained[factor_idx]),
+                }
+            )
+    pd.DataFrame(loading_rows).to_csv(out_dir / "topic_factor_pca_loadings.csv", index=False)
+    score_frame = pd.DataFrame(scores, columns=[f"topic_factor_{i + 1}" for i in range(factor_count)])
+    score_frame.insert(0, "date", x.index)
+    score_frame.to_csv(out_dir / "topic_factor_pca_scores.csv", index=False)
+
+    fig, ax = plt.subplots(figsize=(10, 5))
+    for col in score_frame.columns[1:]:
+        scaled = score_frame[col] / score_frame[col].std() if score_frame[col].std() else score_frame[col]
+        ax.plot(score_frame["date"], scaled.cumsum(), label=col)
+    ax.set_title("Latent Topic-Managed Factors")
+    ax.set_ylabel("Cumulative standardized score")
+    ax.grid(alpha=0.25)
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    for dest in [fig_dir / "latent_topic_factors.png", public_fig_dir / "latent_topic_factors.png"]:
+        fig.savefig(dest, dpi=180)
+    plt.close(fig)
+
+    return {
+        "topic_factor_rows": int(len(returns)),
+        "topic_factor_topics": int(returns["topic"].nunique()),
+        "topic_factor_pca_topics": int(len(valid_topics)),
+        "topic_factor_count": int(factor_count),
+        "topic_factor_first_explained_variance": float(explained[0]) if len(explained) else None,
+    }
+
+
 def _daily_event_study_tables(
     root: Path,
     out_dir: Path,
@@ -2233,6 +2334,16 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
             }
         )
     metrics.update(_factor_adjusted_long_short(root, ls, out_dir, lead))
+    metrics.update(
+        _topic_managed_factor_discovery(
+            panel,
+            topic_cols,
+            out_dir,
+            fig_dir,
+            public_fig_dir,
+            target_col,
+        )
+    )
     metrics.update(_event_month_response(root, panel, topic_cols, out_dir))
     metrics.update(_daily_event_study_tables(root, out_dir, fig_dir, public_fig_dir))
     metrics.update(_robustness_summary(panel, topic_cols, out_dir, target_col))

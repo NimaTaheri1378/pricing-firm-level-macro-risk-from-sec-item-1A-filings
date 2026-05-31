@@ -29,4 +29,6 @@ during the scaled modeling stage. FRED-backed macro shocks are built from ALFRED
 vintages when available, using the latest observation available at each vintage
 date rather than later revised histories. The monthly panel carries both
 one-month and three-month forward return horizons, plus CRSP-derived momentum,
-turnover, and illiquidity controls when the needed fields are available.
+turnover, and illiquidity controls when the needed fields are available. After
+forming topic-managed long-short portfolios, the results stage runs a compact
+latent factor diagnostic with PCA/SVD loadings and factor-score series.

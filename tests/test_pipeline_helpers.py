@@ -19,6 +19,7 @@ from sec_risk_pricing.pipeline import (
     _shock_topic,
     _to_naive_date,
     _topic_exposure_build,
+    _topic_managed_factor_discovery,
 )
 
 
@@ -339,6 +340,46 @@ def test_future_compound_return_sorts_by_firm_date_before_horizon():
     assert pd.isna(two_month.iloc[0])
     assert round(two_month.iloc[1], 6) == 0.56
     assert pd.isna(two_month.iloc[2])
+
+
+def test_topic_managed_factor_discovery_writes_pca_outputs(tmp_path: Path):
+    dates = pd.date_range("2020-01-31", periods=4, freq="ME")
+    rows = []
+    for date_idx, date in enumerate(dates):
+        for permno in range(150):
+            base = permno / 149
+            rows.append(
+                {
+                    "date": date,
+                    "permno": permno,
+                    "inflation": base,
+                    "rates": 1 - base,
+                    "energy": (permno % 30) / 29,
+                    "ret_fwd_1m": 0.01 * base - 0.004 * date_idx,
+                }
+            )
+    panel = pd.DataFrame(rows)
+    out_dir = tmp_path / "artifacts" / "tables"
+    fig_dir = tmp_path / "artifacts" / "figures"
+    public_fig_dir = tmp_path / "docs" / "figures"
+    out_dir.mkdir(parents=True)
+    fig_dir.mkdir(parents=True)
+    public_fig_dir.mkdir(parents=True)
+
+    metrics = _topic_managed_factor_discovery(
+        panel,
+        ["inflation", "rates", "energy"],
+        out_dir,
+        fig_dir,
+        public_fig_dir,
+        "ret_fwd_1m",
+    )
+
+    assert metrics["topic_factor_topics"] == 3
+    assert metrics["topic_factor_count"] >= 1
+    assert (out_dir / "topic_managed_portfolio_returns.csv").exists()
+    assert (out_dir / "topic_factor_pca_loadings.csv").exists()
+    assert (public_fig_dir / "latent_topic_factors.png").exists()
 
 
 def test_event_month_response_writes_topic_event_tables(tmp_path: Path):

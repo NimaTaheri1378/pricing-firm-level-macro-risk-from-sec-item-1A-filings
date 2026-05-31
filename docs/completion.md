@@ -32,6 +32,7 @@ public-safety checks. A partial run or one completed stage is not completion.
 | Sample and topic-validation tables | `artifacts/tables/sample_counts_by_year.csv`, `topic_validation_summary.csv`, `topic_exposure_by_year.csv` | Pending panel |
 | Econometric tables and exposure-sorted figures | `manifests/results/econometrics_figures.json`, `artifacts/tables/`, `docs/figures/` | Pending panel |
 | Factor-adjusted portfolio alphas | `artifacts/tables/<topic>_factor_adjusted_long_short.csv` | Pending panel |
+| Topic-managed latent factor diagnostics | `artifacts/tables/topic_managed_*`, `topic_factor_pca_*`, `docs/figures/latent_topic_factors.png` | Pending panel |
 | Rank-IC, decile spread, event-response, and robustness tables | `artifacts/tables/rank_ic_*`, `topic_decile_*`, `event_month_*`, `daily_event_*`, `robustness_summary.csv` | Pending panel |
 | Predictive ML models | ElasticNet, optional LightGBM feature importance, and CUDA MLP metrics in results manifest | Pending panel |
 | GPU ML model run | Results manifest fields for CUDA device count and model artifact under ignored `artifacts/` | Pending panel |
