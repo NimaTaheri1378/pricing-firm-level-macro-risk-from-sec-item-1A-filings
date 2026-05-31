@@ -401,10 +401,12 @@ def _sec_item1a_pull(root: Path, delay_seconds: float, workers: int = 4) -> dict
     metadata["filing_date"] = pd.to_datetime(metadata["filing_date"], errors="coerce")
     metadata = metadata.dropna(subset=["filing_date", "cik", "accession", "primary_document"])
     metadata = metadata[metadata["form"].isin(["10-K", "10-K/A", "10-Q", "10-Q/A"])]
+    metadata = metadata.drop_duplicates(subset=["cik", "accession", "primary_document"])
     metadata["year"] = metadata["filing_date"].dt.year
     rows_by_year: dict[str, int] = {}
     rate_lock = threading.Lock()
     next_request_at = {"value": time.monotonic()}
+    thread_local = threading.local()
 
     def wait_for_slot() -> None:
         with rate_lock:
@@ -416,7 +418,16 @@ def _sec_item1a_pull(root: Path, delay_seconds: float, workers: int = 4) -> dict
 
     def fetch_one(record: dict[str, Any]) -> dict[str, Any] | None:
         wait_for_slot()
-        html = fetch_archive_document(record["cik"], record["accession"], record["primary_document"])
+        session = getattr(thread_local, "session", None)
+        if session is None:
+            session = requests.Session()
+            thread_local.session = session
+        html = fetch_archive_document(
+            record["cik"],
+            record["accession"],
+            record["primary_document"],
+            session=session,
+        )
         text = extract_item_1a(html_to_text(html))
         return {
             "cik": str(record["cik"]).zfill(10),

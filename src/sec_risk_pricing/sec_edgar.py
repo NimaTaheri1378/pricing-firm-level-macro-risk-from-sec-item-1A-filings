@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import re
 import time
+from functools import lru_cache
+from html import unescape
 from pathlib import Path
 from typing import Any
 
 import requests
-from bs4 import BeautifulSoup
 
 from .config import require_secret
 from .manifest import write_manifest
@@ -16,9 +17,14 @@ SEC_BASE = "https://data.sec.gov"
 SEC_ARCHIVE_BASE = "https://www.sec.gov/Archives/edgar/data"
 
 
+@lru_cache(maxsize=1)
+def _sec_user_agent() -> str:
+    return require_secret("SEC_USER_AGENT")
+
+
 def headers() -> dict[str, str]:
     return {
-        "User-Agent": require_secret("SEC_USER_AGENT"),
+        "User-Agent": _sec_user_agent(),
         "Accept-Encoding": "gzip, deflate",
         "Host": "data.sec.gov",
     }
@@ -37,13 +43,20 @@ def fetch_submission_file(name: str, timeout: int = 30) -> dict[str, Any]:
     return response.json()
 
 
-def fetch_archive_document(cik: str, accession: str, primary_doc: str, timeout: int = 45) -> str:
+def fetch_archive_document(
+    cik: str,
+    accession: str,
+    primary_doc: str,
+    timeout: int = 45,
+    session: requests.Session | None = None,
+) -> str:
     cik_int = str(int(str(cik)))
     accession_clean = accession.replace("-", "")
     url = f"{SEC_ARCHIVE_BASE}/{cik_int}/{accession_clean}/{primary_doc}"
     req_headers = headers().copy()
     req_headers["Host"] = "www.sec.gov"
-    response = requests.get(url, headers=req_headers, timeout=timeout)
+    client = session or requests
+    response = client.get(url, headers=req_headers, timeout=timeout)
     response.raise_for_status()
     return response.text
 
@@ -99,10 +112,12 @@ def all_submission_rows(cik: str, delay_seconds: float = 0.2) -> list[dict[str, 
 
 
 def html_to_text(html: str) -> str:
-    soup = BeautifulSoup(html, "lxml")
-    for tag in soup(["script", "style", "ix:header", "table"]):
-        tag.decompose()
-    text = soup.get_text("\n")
+    text = re.sub(r"(?is)<!--.*?-->", " ", html)
+    text = re.sub(r"(?is)<(script|style|ix:header|table)\b.*?</\1>", " ", text)
+    text = re.sub(r"(?is)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?is)</(p|div|tr|li|h[1-6])\s*>", "\n", text)
+    text = re.sub(r"(?is)<[^>]+>", " ", text)
+    text = unescape(text)
     text = re.sub(r"\xa0", " ", text)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
