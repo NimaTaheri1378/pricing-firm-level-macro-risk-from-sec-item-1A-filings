@@ -59,6 +59,12 @@ controls such as book-to-market, profitability, investment, and leverage using a
 six-month accounting availability lag, and Fama-French factor data for excess
 returns and factor-adjusted long-short alphas.
 
+The primary text layer uses `sentence-transformers` when available: Item 1A
+sentences are embedded on GPU, taxonomy seed phrases are embedded into the same
+space, and filing-level topic exposures are scored from cosine similarity while
+retaining seed-count columns for transparent robustness checks. The scaled run
+also writes an ignored filing-embedding store under `data/features/`.
+
 ## Public-Safe Rule
 
 Before any push, run:

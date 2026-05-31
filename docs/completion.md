@@ -23,7 +23,7 @@ public-safety checks. A partial run or one completed stage is not completion.
 | Full WRDS CRSP/Compustat/CCM pulls | WRDS manifests and cached Parquet row checks | Implemented for current full run inputs |
 | SEC 10-K/10-Q metadata, 2006-2025 | `manifests/sec/submissions_metadata.json` | Implemented |
 | SEC Item 1A archive extraction, all years | `manifests/sec/item1a/<year>.json` for every year | Running |
-| Topic exposure matrix | `manifests/features/topic_scores/<year>.json` | Pending full Item 1A completion |
+| Embedding-based topic exposure matrix | `manifests/features/topic_scores/<year>.json`, `data/features/filing_embeddings/` | Pending full Item 1A completion |
 | Macro series and shocks from FRED/ALFRED/BLS/BEA/EIA | `manifests/macro/*.json`, including `alfred_observations.json` | Implemented; verify ALFRED manifest after full run |
 | Benchmark Fama-French factors | `manifests/factors/french_factors_monthly.json`, panel `factor_columns` | Pending full run factor pull |
 | Point-in-time monthly panel | `manifests/panel/monthly_panel.json` | Pending topic exposures |

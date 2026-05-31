@@ -13,9 +13,11 @@ levels. Fama-French factors are pulled from the Kenneth French Data Library and
 merged at month end so predictive tests can use excess returns and factor-adjusted
 portfolio alphas.
 
-The first implementation uses a transparent seed-taxonomy scorer. Embedding-based
-extensions are isolated behind the same topic-score interface so they can be added
-without changing downstream panel or econometric code.
+The primary implementation uses sentence embeddings plus a transparent taxonomy.
+Item 1A sentences are embedded with `sentence-transformers`, taxonomy seed phrases
+are embedded into the same space, and topic exposure is based on similarity to the
+topic seed vectors. The seed-count scorer is retained in the same output table as
+a transparent robustness and fallback measure.
 
 Baseline tests include sample and topic-validation tables, cross-sectional return
 regressions, rank information coefficients, exposure-sorted portfolio spreads,

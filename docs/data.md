@@ -22,6 +22,10 @@ macro variables, the shock builder prefers ALFRED vintage rows and uses the late
 observation available on each vintage date, avoiding future macro-data revisions
 in event timing.
 
+The topic layer stores both embedding-based exposure scores and seed-count
+diagnostics. Filing embeddings and topic-score manifests are private research
+outputs under ignored `data/features/` and `manifests/features/`.
+
 Every restricted extract writes a manifest with row counts and status. SEC Item 1A
 manifests also compare output accessions to metadata accessions so unavailable
 archive documents are visible as fetch-error rows rather than silently omitted.

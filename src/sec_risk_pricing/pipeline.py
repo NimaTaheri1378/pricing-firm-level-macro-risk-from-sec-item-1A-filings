@@ -41,7 +41,13 @@ from .sec_edgar import (
     recent_filings_table,
     sec_smoke,
 )
-from .topics import score_topics
+from .topics import (
+    representative_sentences,
+    score_topics,
+    score_topics_from_embeddings,
+    split_sentences,
+    topic_seed_texts,
+)
 from .wrds_access import connect_wrds, discover_schema, raw_sql_to_parquet, smoke_wrds
 
 
@@ -842,7 +848,7 @@ def _sec_item1a_pull(root: Path, delay_seconds: float, workers: int = 4) -> dict
     return rows_by_year
 
 
-def _topic_exposure_build(root: Path, taxonomy: dict[str, Any], workers: int = 1) -> dict[str, int]:
+def _seed_topic_exposure_build(root: Path, taxonomy: dict[str, Any], workers: int = 1) -> dict[str, int]:
     in_root = root / "data" / "sec" / "item1a"
     rows_by_year: dict[str, int] = {}
     for file in _parquet_tree(in_root):
@@ -880,11 +886,207 @@ def _topic_exposure_build(root: Path, taxonomy: dict[str, Any], workers: int = 1
             year=int(year),
             rows=int(len(frame)),
             filings=int(len(filings)),
+            method="seed",
             workers=int(worker_count),
             output=str(out),
         )
         rows_by_year[year] = int(len(frame))
     return rows_by_year
+
+
+def _embedding_topic_exposure_build(
+    root: Path,
+    taxonomy: dict[str, Any],
+    *,
+    model_name: str,
+    max_sentences: int,
+    batch_size: int,
+) -> dict[str, int]:
+    from sentence_transformers import SentenceTransformer
+
+    try:
+        import torch
+
+        device = "cuda" if torch.cuda.is_available() else "cpu"
+        cuda_devices = int(torch.cuda.device_count()) if torch.cuda.is_available() else 0
+    except Exception:
+        device = "cpu"
+        cuda_devices = 0
+
+    model = SentenceTransformer(
+        model_name,
+        device=device,
+        cache_folder=str(root / ".cache" / "huggingface"),
+    )
+    seed_texts = topic_seed_texts(taxonomy)
+    topic_names = list(seed_texts)
+    topic_vectors_raw = model.encode(
+        [seed_texts[name] for name in topic_names],
+        batch_size=min(max(1, int(batch_size)), max(1, len(topic_names))),
+        convert_to_numpy=True,
+        normalize_embeddings=True,
+        show_progress_bar=False,
+    )
+    topic_vectors = {topic: topic_vectors_raw[idx] for idx, topic in enumerate(topic_names)}
+
+    in_root = root / "data" / "sec" / "item1a"
+    rows_by_year: dict[str, int] = {}
+    for file in _parquet_tree(in_root):
+        year_part = next((part for part in file.parts if part.startswith("year=")), None)
+        if not year_part:
+            continue
+        year = year_part.split("=", 1)[1]
+        out = root / "data" / "features" / "topic_scores" / f"year={year}" / "part.parquet"
+        embed_out = (
+            root / "data" / "features" / "filing_embeddings" / f"year={year}" / "part.parquet"
+        )
+        manifest = root / "manifests" / "features" / "topic_scores" / f"{year}.json"
+        existing = read_json(manifest)
+        if (
+            existing.get("status") == "success"
+            and existing.get("method") == "embedding_taxonomy"
+            and existing.get("model") == model_name
+            and out.exists()
+            and embed_out.exists()
+        ):
+            rows_by_year[year] = int(existing.get("rows", 0))
+            continue
+
+        filings = pd.read_parquet(file)
+        records = filings.to_dict("records")
+        sentence_texts: list[str] = []
+        spans: list[tuple[int, int, int, int]] = []
+        for record in records:
+            text = str(record.get("item_1a_text") or "")
+            sentences = split_sentences(text)
+            full_count = len(sentences)
+            selected = sentences
+            if len(sentences) > max_sentences:
+                selected = representative_sentences(text, max_sentences=max_sentences)
+            start = len(sentence_texts)
+            sentence_texts.extend(selected)
+            spans.append((start, len(sentence_texts), full_count, len(selected)))
+
+        if sentence_texts:
+            sentence_vectors = model.encode(
+                sentence_texts,
+                batch_size=max(1, int(batch_size)),
+                convert_to_numpy=True,
+                normalize_embeddings=True,
+                show_progress_bar=False,
+            )
+        else:
+            sentence_vectors = np.empty((0, len(topic_vectors_raw[0])), dtype="float32")
+
+        topic_rows: list[dict[str, Any]] = []
+        embedding_rows: list[dict[str, Any]] = []
+        for record, (start, end, full_count, sampled_count) in zip(records, spans):
+            vectors = sentence_vectors[start:end]
+            scores = score_topics_from_embeddings(
+                str(record.get("item_1a_text") or ""),
+                taxonomy,
+                vectors,
+                topic_vectors,
+            )
+            if not scores.empty:
+                scores["cik"] = str(record.get("cik", "")).zfill(10)
+                scores["accession"] = record.get("accession")
+                scores["form"] = record.get("form")
+                scores["filing_date"] = record.get("filing_date")
+                scores["acceptance_datetime"] = record.get("acceptance_datetime")
+                scores["effective_date"] = _effective_date_from_record(record)
+                scores["item_1a_chars"] = record.get("item_1a_chars")
+                scores["full_sentence_count"] = full_count
+                scores["sampled_sentence_count"] = sampled_count
+                topic_rows.extend(scores.to_dict("records"))
+            if len(vectors):
+                doc_vector = np.asarray(vectors, dtype="float32").mean(axis=0)
+            else:
+                doc_vector = np.zeros(len(topic_vectors_raw[0]), dtype="float32")
+            embedding_rows.append(
+                {
+                    "cik": str(record.get("cik", "")).zfill(10),
+                    "accession": record.get("accession"),
+                    "form": record.get("form"),
+                    "filing_date": record.get("filing_date"),
+                    "acceptance_datetime": record.get("acceptance_datetime"),
+                    "effective_date": _effective_date_from_record(record),
+                    "item_1a_chars": record.get("item_1a_chars"),
+                    "full_sentence_count": full_count,
+                    "sampled_sentence_count": sampled_count,
+                    "embedding_model": model_name,
+                    "embedding": doc_vector.astype("float32").tolist(),
+                }
+            )
+
+        frame = pd.DataFrame(topic_rows)
+        embedding_frame = pd.DataFrame(embedding_rows)
+        out.parent.mkdir(parents=True, exist_ok=True)
+        embed_out.parent.mkdir(parents=True, exist_ok=True)
+        frame.to_parquet(out, index=False)
+        embedding_frame.to_parquet(embed_out, index=False)
+        write_manifest(
+            manifest,
+            "success",
+            year=int(year),
+            rows=int(len(frame)),
+            filings=int(len(filings)),
+            embedding_rows=int(len(embedding_frame)),
+            model=model_name,
+            method="embedding_taxonomy",
+            workers=1,
+            max_sentences_per_filing=int(max_sentences),
+            batch_size=int(batch_size),
+            device=device,
+            cuda_devices=cuda_devices,
+            output=str(out),
+            embedding_output=str(embed_out),
+        )
+        rows_by_year[year] = int(len(frame))
+    return rows_by_year
+
+
+def _topic_exposure_build(
+    root: Path,
+    taxonomy: dict[str, Any],
+    workers: int = 1,
+    method: str = "seed",
+    model_name: str = "sentence-transformers/all-MiniLM-L6-v2",
+    max_sentences: int = 32,
+    batch_size: int = 512,
+) -> dict[str, int]:
+    if method in {"embedding", "auto"}:
+        try:
+            return _embedding_topic_exposure_build(
+                root,
+                taxonomy,
+                model_name=model_name,
+                max_sentences=max_sentences,
+                batch_size=batch_size,
+            )
+        except ImportError:
+            fallback = root / "manifests" / "features" / "topic_scores" / "embedding_fallback.json"
+            write_manifest(
+                fallback,
+                "partial",
+                reason="sentence_transformers_unavailable",
+                fallback_method="seed",
+            )
+            if method == "embedding":
+                raise
+        except Exception as exc:
+            fallback = root / "manifests" / "features" / "topic_scores" / "embedding_fallback.json"
+            write_manifest(
+                fallback,
+                "failed",
+                reason="embedding_topic_build_failed",
+                error_type=type(exc).__name__,
+                error=str(exc)[:240],
+                fallback_method="seed",
+            )
+            if method == "embedding":
+                raise
+    return _seed_topic_exposure_build(root, taxonomy, workers=workers)
 
 
 def _build_monthly_panel(root: Path) -> int:
@@ -2243,6 +2445,14 @@ def full(run_id: str) -> dict[str, Any]:
         settings.root,
         settings.taxonomy,
         workers=int(settings.data["runtime"].get("topic_workers", 1)),
+        method=str(settings.data["runtime"].get("topic_method", "embedding")),
+        model_name=str(
+            settings.data["runtime"].get(
+                "embedding_model", "sentence-transformers/all-MiniLM-L6-v2"
+            )
+        ),
+        max_sentences=int(settings.data["runtime"].get("embedding_max_sentences_per_filing", 32)),
+        batch_size=int(settings.data["runtime"].get("embedding_batch_size", 512)),
     )
 
     macro_series = sorted(

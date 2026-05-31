@@ -14,7 +14,11 @@ runtime:
   wrds_max_connections: 2
   sec_min_delay_seconds: 0.20
   sec_doc_workers: 16
+  topic_method: "embedding"
   topic_workers: 16
+  embedding_model: "sentence-transformers/all-MiniLM-L6-v2"
+  embedding_max_sentences_per_filing: 32
+  embedding_batch_size: 1024
   daily_event_pre_days: 5
   daily_event_post_days: 60
   daily_event_z_threshold: 2.0
