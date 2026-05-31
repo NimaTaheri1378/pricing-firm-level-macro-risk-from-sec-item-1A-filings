@@ -16,6 +16,7 @@ The code is designed for a restricted-data workflow:
 python -m pip install -e ".[ml,dev]"
 sec-risk bootstrap
 sec-risk smoke --run-id smoke_local
+python scripts/build_public_demo.py
 ```
 
 On Amarel, attach all work to the approved allocation:
@@ -85,3 +86,5 @@ folders are not staged.
 - `tests/`: parser, topic, audit, and pipeline-helper smoke tests.
 
 Private data, logs, manifests, and artifacts are created only in ignored folders.
+The `demo/` folder contains a tiny fictional panel for exercising the public
+demo figure path without WRDS or API credentials.

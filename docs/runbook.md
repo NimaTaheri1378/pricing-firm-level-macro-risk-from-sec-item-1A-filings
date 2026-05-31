@@ -55,3 +55,15 @@ git status --short --ignored
 
 Confirm that `.env`, logs, manifests, raw data, private artifacts, and caches are ignored.
 Do not commit or publish raw WRDS/vendor extracts.
+
+## Public Demo
+
+The public demo uses fictional rows only:
+
+```bash
+python scripts/build_public_demo.py
+```
+
+It writes `docs/figures/public_demo_synthetic_topic_spread.png` and an ignored
+metrics file under `artifacts/demo/`. Do not replace the demo fixture with WRDS
+or SEC-derived rows.

@@ -1,4 +1,4 @@
-.PHONY: bootstrap smoke full audit test clean
+.PHONY: bootstrap smoke full audit test demo clean
 
 PYTHON ?= python
 RUN_ID ?= local
@@ -18,6 +18,9 @@ audit:
 
 test:
 	pytest -q
+
+demo:
+	$(PYTHON) scripts/build_public_demo.py
 
 clean:
 	find . -type d -name __pycache__ -prune -exec rm -rf {} +
