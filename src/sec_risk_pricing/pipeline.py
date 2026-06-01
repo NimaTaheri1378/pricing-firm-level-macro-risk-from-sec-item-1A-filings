@@ -1327,7 +1327,7 @@ def _decile_spread_table(
                 bucket = pd.qcut(g[topic], 10, labels=False, duplicates="drop")
             except ValueError:
                 continue
-            tmp = g.assign(bucket=bucket)
+            tmp = g.assign(topic=topic, bucket=bucket)
             high = tmp.loc[tmp["bucket"] == tmp["bucket"].max(), target_col].mean()
             low = tmp.loc[tmp["bucket"] == tmp["bucket"].min(), target_col].mean()
             rows.append({"date": date, "topic": topic, "high_minus_low": high - low})

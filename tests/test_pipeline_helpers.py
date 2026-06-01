@@ -10,6 +10,7 @@ from sec_risk_pricing.pipeline import (
     _collapse_date_ranges,
     _daily_event_study_tables,
     _data_to_signal_diagram,
+    _decile_spread_table,
     _embedding_pca_figure,
     _effective_date_from_record,
     _event_month_response,
@@ -632,3 +633,34 @@ def test_daily_event_panel_and_study_tables(tmp_path: Path):
     assert (out_dir / "daily_event_study_returns.csv").exists()
     assert (out_dir / "daily_event_study_summary.csv").exists()
     assert (public_fig_dir / "rates_daily_event_response.png").exists()
+
+
+def test_decile_spread_table_records_topic_memberships(tmp_path: Path):
+    months = pd.date_range("2020-01-31", periods=3, freq="ME")
+    rows = []
+    for date in months:
+        for permno in range(1, 151):
+            exposure = permno / 150
+            rows.append(
+                {
+                    "date": date,
+                    "permno": permno,
+                    "climate": exposure,
+                    "ret_fwd_1m": exposure * 0.01,
+                }
+            )
+    panel = pd.DataFrame(rows)
+
+    out_dir = tmp_path / "artifacts" / "tables"
+    fig_dir = tmp_path / "artifacts" / "figures"
+    public_fig_dir = tmp_path / "docs" / "figures"
+    out_dir.mkdir(parents=True)
+    fig_dir.mkdir(parents=True)
+    public_fig_dir.mkdir(parents=True)
+
+    metrics = _decile_spread_table(panel, ["climate"], out_dir, fig_dir, public_fig_dir)
+
+    assert metrics["decile_spread_topics"] == 1
+    summary = pd.read_csv(out_dir / "topic_decile_spread_summary.csv")
+    assert "bucket_turnover" in summary.columns
+    assert summary.loc[0, "topic"] == "climate"
