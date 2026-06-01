@@ -32,6 +32,10 @@ one-month and three-month forward return horizons, plus CRSP-derived momentum,
 turnover, and illiquidity controls when the needed fields are available. After
 forming topic-managed long-short portfolios, the results stage runs a compact
 latent factor diagnostic with PCA/SVD loadings and factor-score series.
+The empirical diagnostics also include explicit timing-placebo tables that
+contrast active exposures with lagged and one-month-ahead placebo exposures,
+heterogeneity spreads across size and book-to-market subsamples, and
+macro-conditioned topic spreads in months with mapped official release shocks.
 
 The public figure pack is generated from scripts rather than notebooks. It covers
 sample coverage, aggregate topic trends, topic-year and industry-topic heatmaps,

@@ -1,7 +1,10 @@
 from pathlib import Path
 
-import matplotlib.pyplot as plt
+import matplotlib
 import pandas as pd
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 
 from sec_risk_pricing.manifest import read_json, write_manifest
 from sec_risk_pricing.pipeline import (
@@ -16,9 +19,12 @@ from sec_risk_pricing.pipeline import (
     _event_month_response,
     _figure_quality_checks,
     _future_compound_return,
+    _heterogeneity_spread_tests,
     _industry_topic_heatmap,
     _lightgbm_importance_figure,
+    _macro_conditioned_topic_spreads,
     _parquet_tree,
+    _placebo_timing_tests,
     _rolling_rank_ic_figure,
     _sample_coverage_figure,
     _score_topic_record,
@@ -486,6 +492,51 @@ def test_proposal_grade_visual_pack_writes_public_figures(tmp_path: Path):
     assert (public_fig_dir / "topic_cooccurrence_network.png").exists()
     assert (public_fig_dir / "data_to_signal_pipeline.png").exists()
     assert (public_fig_dir / "lightgbm_feature_importance.png").exists()
+
+
+def test_empirical_timing_heterogeneity_and_macro_tables(tmp_path: Path):
+    dates = pd.date_range("2020-01-31", periods=5, freq="ME")
+    rows = []
+    for month_idx, date in enumerate(dates):
+        for firm_idx in range(160):
+            exposure = firm_idx / 159
+            rows.append(
+                {
+                    "date": date,
+                    "permno": 10000 + firm_idx,
+                    "rates": exposure,
+                    "inflation": 1.0 - exposure,
+                    "ret_fwd_1m": 0.012 * exposure + 0.0005 * month_idx,
+                    "market_equity": 100.0 + firm_idx,
+                    "book_to_market": 0.2 + 0.8 * (1.0 - exposure),
+                }
+            )
+    panel = pd.DataFrame(rows)
+    panel["market_equity"] = panel["market_equity"].astype("Float64")
+    panel["book_to_market"] = panel["book_to_market"].astype("Float64")
+    panel.loc[0, "market_equity"] = pd.NA
+    panel.loc[1, "book_to_market"] = pd.NA
+    macro_path = tmp_path / "data" / "macro" / "macro_shocks.parquet"
+    macro_path.parent.mkdir(parents=True)
+    pd.DataFrame(
+        [
+            {"series_id": "FEDFUNDS", "date": "2020-01-15", "shock_z36": 2.0},
+            {"series_id": "FEDFUNDS", "date": "2020-02-15", "shock_z36": -1.8},
+        ]
+    ).to_parquet(macro_path, index=False)
+    out_dir = tmp_path / "artifacts" / "tables"
+    out_dir.mkdir(parents=True)
+
+    timing = _placebo_timing_tests(panel, ["rates", "inflation"], out_dir)
+    heterogeneity = _heterogeneity_spread_tests(panel, ["rates", "inflation"], out_dir)
+    macro = _macro_conditioned_topic_spreads(tmp_path, panel, ["rates", "inflation"], out_dir)
+
+    assert timing["placebo_timing_topics"] == 2
+    assert heterogeneity["heterogeneity_topics"] == 2
+    assert macro["macro_conditioned_topics"] == 1
+    assert (out_dir / "placebo_timing_summary.csv").exists()
+    assert (out_dir / "heterogeneity_topic_spread_summary.csv").exists()
+    assert (out_dir / "macro_conditioned_topic_spread_summary.csv").exists()
 
 
 def test_event_month_response_writes_topic_event_tables(tmp_path: Path):

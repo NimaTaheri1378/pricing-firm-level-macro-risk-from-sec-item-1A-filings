@@ -10,6 +10,7 @@ Expected public-safe outputs:
 - Monthly Fama-MacBeth coefficient summaries and exposure-sorted return spreads.
 - Rank information coefficients and topic-decile spread diagnostics.
 - Event-month and sparse daily event-window response summaries around large macro shocks.
+- Placebo timing, size/book-to-market heterogeneity, and macro-conditioned spread diagnostics.
 - Factor-adjusted long-short alpha summaries using public benchmark factors.
 - Topic-managed latent-factor diagnostics and filing-embedding PCA samples.
 - Topic-year and industry-topic heatmaps for aggregate disclosure intensity.

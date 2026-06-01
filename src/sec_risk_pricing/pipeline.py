@@ -820,7 +820,7 @@ def _sec_item1a_pull(root: Path, delay_seconds: float, workers: int = 4) -> dict
                             last_accession=record["accession"],
                         )
                         raise
-                except Exception:
+                except Exception as exc:
                     failures += 1
                     rows.append(failed_row(record, exc))
                     if failures >= 25:
@@ -1294,6 +1294,18 @@ def _build_monthly_panel(root: Path) -> int:
 
 def _topic_columns(frame: pd.DataFrame) -> list[str]:
     return [col for col in frame.columns if col in TOPIC_NAMES]
+
+
+def _topic_analysis_subset(panel: pd.DataFrame, topic_cols: list[str], limit: int = 8) -> list[str]:
+    ranked: list[tuple[int, int, str]] = []
+    for topic in topic_cols:
+        if topic not in panel.columns:
+            continue
+        values = pd.to_numeric(panel[topic], errors="coerce")
+        ranked.append((int(values.notna().sum()), int(values.nunique(dropna=True)), topic))
+    ranked = [row for row in ranked if row[0] > 0 and row[1] > 1]
+    ranked.sort(key=lambda row: (row[0], row[1], row[2]), reverse=True)
+    return [topic for _, _, topic in ranked[:limit]]
 
 
 def _rank_ic_table(
@@ -1864,6 +1876,254 @@ def _robustness_summary(
     table = pd.DataFrame(rows)
     table.to_csv(out_dir / "robustness_summary.csv", index=False)
     return {"robustness_specs": int(len(table)), "robustness_topics": int(table["topic"].nunique())}
+
+
+def _placebo_timing_tests(
+    panel: pd.DataFrame,
+    topic_cols: list[str],
+    out_dir: Path,
+    target_col: str = "ret_fwd_1m",
+) -> dict[str, Any]:
+    if target_col not in panel.columns or "permno" not in panel.columns or "date" not in panel.columns:
+        return {"placebo_timing_rows": 0, "placebo_timing_topics": 0}
+    topics = _topic_analysis_subset(panel, topic_cols)
+    if not topics:
+        return {"placebo_timing_rows": 0, "placebo_timing_topics": 0}
+
+    work = panel[["date", "permno", target_col, *topics]].copy()
+    work["date"] = pd.to_datetime(work["date"], errors="coerce")
+    work = work.sort_values(["permno", "date"])
+    rows: list[dict[str, Any]] = []
+    timings = [("active", ""), ("lag1", "_lag1"), ("lead1_placebo", "_lead1_placebo")]
+    for topic in topics:
+        work[f"{topic}_lag1"] = work.groupby("permno")[topic].shift(1)
+        work[f"{topic}_lead1_placebo"] = work.groupby("permno")[topic].shift(-1)
+        for timing, suffix in timings:
+            signal_col = topic if not suffix else f"{topic}{suffix}"
+            for date, group in work.groupby("date"):
+                g = group[[signal_col, target_col]].replace([np.inf, -np.inf], np.nan).dropna()
+                if len(g) < 50 or g[signal_col].nunique() < 5:
+                    continue
+                try:
+                    bucket = pd.qcut(g[signal_col], 5, labels=False, duplicates="drop")
+                except ValueError:
+                    continue
+                tmp = g.assign(bucket=bucket)
+                high = tmp.loc[tmp["bucket"] == tmp["bucket"].max(), target_col].mean()
+                low = tmp.loc[tmp["bucket"] == tmp["bucket"].min(), target_col].mean()
+                rows.append(
+                    {
+                        "date": date,
+                        "topic": topic,
+                        "timing": timing,
+                        "rank_ic": g[signal_col].rank().corr(g[target_col].rank()),
+                        "high_minus_low": high - low,
+                        "n": int(len(g)),
+                    }
+                )
+
+    table = pd.DataFrame(rows)
+    if table.empty:
+        return {"placebo_timing_rows": 0, "placebo_timing_topics": 0}
+    table = table.sort_values(["topic", "timing", "date"])
+    table.to_csv(out_dir / "placebo_timing_by_topic_month.csv", index=False)
+    summary = (
+        table.groupby(["topic", "timing"])
+        .agg(
+            mean_rank_ic=("rank_ic", "mean"),
+            mean_spread=("high_minus_low", "mean"),
+            spread_std=("high_minus_low", "std"),
+            months=("high_minus_low", "count"),
+            mean_n=("n", "mean"),
+        )
+        .reset_index()
+    )
+    denom = (summary["spread_std"] / np.sqrt(summary["months"])).replace(0, np.nan)
+    summary["spread_t_stat_naive"] = summary["mean_spread"] / denom
+    summary.to_csv(out_dir / "placebo_timing_summary.csv", index=False)
+    return {
+        "placebo_timing_rows": int(len(table)),
+        "placebo_timing_topics": int(table["topic"].nunique()),
+        "placebo_timing_specs": int(summary.groupby(["topic", "timing"]).ngroups),
+    }
+
+
+def _heterogeneity_spread_tests(
+    panel: pd.DataFrame,
+    topic_cols: list[str],
+    out_dir: Path,
+    target_col: str = "ret_fwd_1m",
+) -> dict[str, Any]:
+    if target_col not in panel.columns or "date" not in panel.columns:
+        return {"heterogeneity_rows": 0, "heterogeneity_topics": 0}
+    topics = _topic_analysis_subset(panel, topic_cols)
+    if not topics:
+        return {"heterogeneity_rows": 0, "heterogeneity_topics": 0}
+
+    split_sources = [col for col in ["market_equity", "book_to_market"] if col in panel.columns]
+    if not split_sources:
+        return {"heterogeneity_rows": 0, "heterogeneity_topics": 0}
+    work = panel[["date", target_col, *topics, *split_sources]].copy()
+    work["date"] = pd.to_datetime(work["date"], errors="coerce")
+    split_cols: list[tuple[str, str]] = []
+    if "market_equity" in work.columns:
+        values = pd.to_numeric(work["market_equity"], errors="coerce")
+        med = values.groupby(work["date"]).transform("median")
+        valid = values.notna() & med.notna()
+        group = pd.Series(pd.NA, index=work.index, dtype="object")
+        group.loc[valid & (values <= med)] = "small_me"
+        group.loc[valid & (values > med)] = "large_me"
+        work["size_group"] = group
+        split_cols.append(("size", "size_group"))
+    if "book_to_market" in work.columns:
+        values = pd.to_numeric(work["book_to_market"], errors="coerce")
+        med = values.groupby(work["date"]).transform("median")
+        valid = values.notna() & med.notna()
+        group = pd.Series(pd.NA, index=work.index, dtype="object")
+        group.loc[valid & (values <= med)] = "low_bm"
+        group.loc[valid & (values > med)] = "high_bm"
+        work["bm_group"] = group
+        split_cols.append(("book_to_market", "bm_group"))
+
+    rows: list[dict[str, Any]] = []
+    for split_name, split_col in split_cols:
+        for (date, subgroup), group in work.dropna(subset=[split_col]).groupby(["date", split_col]):
+            for topic in topics:
+                g = group[[topic, target_col]].replace([np.inf, -np.inf], np.nan).dropna()
+                if len(g) < 50 or g[topic].nunique() < 5:
+                    continue
+                try:
+                    bucket = pd.qcut(g[topic], 5, labels=False, duplicates="drop")
+                except ValueError:
+                    continue
+                tmp = g.assign(bucket=bucket)
+                high = tmp.loc[tmp["bucket"] == tmp["bucket"].max(), target_col].mean()
+                low = tmp.loc[tmp["bucket"] == tmp["bucket"].min(), target_col].mean()
+                rows.append(
+                    {
+                        "date": date,
+                        "split": split_name,
+                        "subsample": subgroup,
+                        "topic": topic,
+                        "high_minus_low": high - low,
+                        "rank_ic": g[topic].rank().corr(g[target_col].rank()),
+                        "n": int(len(g)),
+                    }
+                )
+
+    table = pd.DataFrame(rows)
+    if table.empty:
+        return {"heterogeneity_rows": 0, "heterogeneity_topics": 0}
+    table = table.sort_values(["split", "subsample", "topic", "date"])
+    table.to_csv(out_dir / "heterogeneity_topic_spreads.csv", index=False)
+    summary = (
+        table.groupby(["split", "subsample", "topic"])["high_minus_low"]
+        .agg(["mean", "std", "count"])
+        .reset_index()
+        .rename(columns={"count": "months", "mean": "mean_spread"})
+    )
+    denom = (summary["std"] / np.sqrt(summary["months"])).replace(0, np.nan)
+    summary["t_stat_naive"] = summary["mean_spread"] / denom
+    summary.to_csv(out_dir / "heterogeneity_topic_spread_summary.csv", index=False)
+    return {
+        "heterogeneity_rows": int(len(table)),
+        "heterogeneity_topics": int(table["topic"].nunique()),
+        "heterogeneity_specs": int(summary.groupby(["split", "subsample", "topic"]).ngroups),
+    }
+
+
+def _macro_conditioned_topic_spreads(
+    root: Path,
+    panel: pd.DataFrame,
+    topic_cols: list[str],
+    out_dir: Path,
+    target_col: str = "ret_fwd_1m",
+) -> dict[str, Any]:
+    macro_path = root / "data" / "macro" / "macro_shocks.parquet"
+    if target_col not in panel.columns or "date" not in panel.columns or not macro_path.exists():
+        return {"macro_conditioned_rows": 0, "macro_conditioned_topics": 0}
+    shocks = pd.read_parquet(macro_path)
+    if shocks.empty or not {"series_id", "date", "shock_z36"}.issubset(shocks.columns):
+        return {"macro_conditioned_rows": 0, "macro_conditioned_topics": 0}
+
+    topics = _topic_analysis_subset(panel, topic_cols)
+    if not topics:
+        return {"macro_conditioned_rows": 0, "macro_conditioned_topics": 0}
+    shocks = shocks.copy()
+    shocks["topic"] = shocks["series_id"].astype(str).map(_shock_topic)
+    shocks = shocks[shocks["topic"].isin(topics)].copy()
+    shocks["shock_z36"] = pd.to_numeric(shocks["shock_z36"], errors="coerce")
+    shocks["date"] = pd.to_datetime(shocks["date"], errors="coerce")
+    shocks = shocks.dropna(subset=["date", "topic", "shock_z36"])
+    if shocks.empty:
+        return {"macro_conditioned_rows": 0, "macro_conditioned_topics": 0}
+    shocks["month"] = shocks["date"] + pd.offsets.MonthEnd(0)
+    shocks["shock_abs_z36"] = shocks["shock_z36"].abs()
+    shocks = (
+        shocks.sort_values("shock_abs_z36")
+        .drop_duplicates(["month", "topic"], keep="last")
+        [["month", "topic", "series_id", "shock_z36", "shock_abs_z36"]]
+    )
+
+    work = panel[["date", target_col, *topics]].copy()
+    work["month"] = pd.to_datetime(work["date"], errors="coerce") + pd.offsets.MonthEnd(0)
+    rows: list[dict[str, Any]] = []
+    for topic in topics:
+        shock_months = shocks[shocks["topic"] == topic]
+        if shock_months.empty:
+            continue
+        for month, group in work.dropna(subset=[topic, target_col]).groupby("month"):
+            g = group[[topic, target_col]].replace([np.inf, -np.inf], np.nan).dropna()
+            if len(g) < 50 or g[topic].nunique() < 5:
+                continue
+            try:
+                bucket = pd.qcut(g[topic], 5, labels=False, duplicates="drop")
+            except ValueError:
+                continue
+            tmp = g.assign(bucket=bucket)
+            high = tmp.loc[tmp["bucket"] == tmp["bucket"].max(), target_col].mean()
+            low = tmp.loc[tmp["bucket"] == tmp["bucket"].min(), target_col].mean()
+            rows.append(
+                {
+                    "month": month,
+                    "topic": topic,
+                    "high_minus_low": high - low,
+                    "rank_ic": g[topic].rank().corr(g[target_col].rank()),
+                    "n": int(len(g)),
+                }
+            )
+
+    spreads = pd.DataFrame(rows)
+    if spreads.empty:
+        return {"macro_conditioned_rows": 0, "macro_conditioned_topics": 0}
+    table = spreads.merge(shocks, on=["month", "topic"], how="inner")
+    if table.empty:
+        return {"macro_conditioned_rows": 0, "macro_conditioned_topics": 0}
+    table["shock_state"] = np.select(
+        [
+            table["shock_z36"] >= 1.5,
+            table["shock_z36"] <= -1.5,
+            table["shock_abs_z36"] >= 1.0,
+        ],
+        ["large_positive", "large_negative", "moderate_abs"],
+        default="quiet_release",
+    )
+    table = table.sort_values(["topic", "month"])
+    table.to_csv(out_dir / "macro_conditioned_topic_spreads.csv", index=False)
+    summary = (
+        table.groupby(["topic", "shock_state"])["high_minus_low"]
+        .agg(["mean", "std", "count"])
+        .reset_index()
+        .rename(columns={"count": "months", "mean": "mean_spread"})
+    )
+    denom = (summary["std"] / np.sqrt(summary["months"])).replace(0, np.nan)
+    summary["t_stat_naive"] = summary["mean_spread"] / denom
+    summary.to_csv(out_dir / "macro_conditioned_topic_spread_summary.csv", index=False)
+    return {
+        "macro_conditioned_rows": int(len(table)),
+        "macro_conditioned_topics": int(table["topic"].nunique()),
+        "macro_conditioned_states": int(summary.groupby(["topic", "shock_state"]).ngroups),
+    }
 
 
 def _sample_and_topic_validation_tables(
@@ -2544,47 +2804,73 @@ def _topic_cooccurrence_figure(
 
 
 def _data_to_signal_diagram(fig_dir: Path, public_fig_dir: Path) -> dict[str, Any]:
-    boxes = [
-        ("SEC Item 1A\n10-K / 10-Q", 0.05, 0.66),
-        ("WRDS CRSP,\nCCM, Compustat", 0.05, 0.38),
-        ("FRED / ALFRED,\nBLS, BEA, EIA", 0.05, 0.10),
-        ("Embedding\nTopic Exposures", 0.37, 0.66),
-        ("Point-in-Time\nPanel", 0.64, 0.50),
-        ("Pricing Tests,\nGPU ML, Figures", 0.82, 0.50),
+    lane_centers = {"Text": 0.78, "Market": 0.52, "Macro": 0.26}
+    box_h = 0.135
+    source_x, source_w = 0.09, 0.17
+    signal_x, signal_w = 0.35, 0.19
+    panel_x, panel_y, panel_w, panel_h = 0.65, 0.19, 0.13, 0.68
+    output_x, output_y, output_w, output_h = 0.84, 0.34, 0.13, 0.36
+    source_boxes = [
+        ("Text", "SEC Item 1A\n10-K / 10-Q"),
+        ("Market", "WRDS\nCRSP / CCM\nCompustat"),
+        ("Macro", "Real-Time Macro\nFRED / ALFRED\nBLS / BEA / EIA"),
     ]
-    arrows = [
-        ((0.25, 0.75), (0.37, 0.75)),
-        ((0.25, 0.47), (0.64, 0.56)),
-        ((0.25, 0.19), (0.64, 0.47)),
-        ((0.57, 0.75), (0.64, 0.58)),
-        ((0.78, 0.56), (0.82, 0.56)),
+    signal_boxes = [
+        ("Text", "Parser +\nRisk Text"),
+        ("Market", "Returns,\nLinks, Controls"),
+        ("Macro", "Release\nShock Series"),
     ]
-    fig, ax = plt.subplots(figsize=(11.5, 5.0), constrained_layout=True)
+    fig, ax = plt.subplots(figsize=(12.5, 5.1), constrained_layout=True)
     ax.set_axis_off()
-    for label, x, y in boxes:
+
+    def add_box(label: str, x: float, y: float, w: float, h: float, facecolor: str) -> None:
         patch = FancyBboxPatch(
             (x, y),
-            0.16,
-            0.16,
-            boxstyle="round,pad=0.018,rounding_size=0.02",
+            w,
+            h,
+            boxstyle="round,pad=0.012,rounding_size=0.018",
             linewidth=1.1,
             edgecolor="#314452",
-            facecolor="#f4f1ea",
+            facecolor=facecolor,
         )
         ax.add_patch(patch)
-        ax.text(x + 0.08, y + 0.08, label, ha="center", va="center", fontsize=10, color="#1d2b34")
-    for start, end in arrows:
+        ax.text(x + w / 2, y + h / 2, label, ha="center", va="center", fontsize=9.2, color="#1d2b34")
+
+    def add_arrow(start: tuple[float, float], end: tuple[float, float]) -> None:
         ax.add_patch(
             FancyArrowPatch(
                 start,
                 end,
                 arrowstyle="-|>",
-                mutation_scale=14,
-                linewidth=1.4,
-                color="#597c80",
+                mutation_scale=12,
+                linewidth=1.25,
+                color="#4e7478",
+                connectionstyle="arc3,rad=0.0",
             )
         )
-    ax.text(0.5, 0.96, "Disclosure-to-Signal Research Pipeline", ha="center", va="center", fontsize=14)
+
+    for lane, label in source_boxes:
+        center = lane_centers[lane]
+        ax.text(0.035, center, lane, ha="right", va="center", fontsize=8.8, color="#53636b")
+        add_box(label, source_x, center - box_h / 2, source_w, box_h, "#f6f1e6")
+    for lane, label in signal_boxes:
+        center = lane_centers[lane]
+        add_box(label, signal_x, center - box_h / 2, signal_w, box_h, "#edf4f3")
+        add_arrow((source_x + source_w + 0.018, center), (signal_x - 0.015, center))
+        add_arrow((signal_x + signal_w + 0.018, center), (panel_x - 0.015, center))
+
+    add_box("Point-in-Time\nFirm-Month\nPanel", panel_x, panel_y, panel_w, panel_h, "#eef2f7")
+    add_box("Pricing Tests\nEvent Windows\nGPU ML\nFigures", output_x, output_y, output_w, output_h, "#f3f0f7")
+    add_arrow((panel_x + panel_w + 0.018, 0.52), (output_x - 0.015, 0.52))
+
+    for x, label in [
+        (source_x + source_w / 2, "Source"),
+        (signal_x + signal_w / 2, "Signal Build"),
+        (panel_x + panel_w / 2, "Panel"),
+        (output_x + output_w / 2, "Outputs"),
+    ]:
+        ax.text(x, 0.91, label, ha="center", va="center", fontsize=9.5, color="#53636b")
+    ax.text(0.5, 0.965, "Disclosure-to-Signal Research Pipeline", ha="center", va="center", fontsize=14)
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
     _save_png_copies(fig, [fig_dir / "data_to_signal_pipeline.png", public_fig_dir / "data_to_signal_pipeline.png"])
@@ -2774,6 +3060,9 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
     )
     metrics.update(_event_month_response(root, panel, topic_cols, out_dir))
     metrics.update(_daily_event_study_tables(root, out_dir, fig_dir, public_fig_dir))
+    metrics.update(_placebo_timing_tests(panel, topic_cols, out_dir, target_col))
+    metrics.update(_heterogeneity_spread_tests(panel, topic_cols, out_dir, target_col))
+    metrics.update(_macro_conditioned_topic_spreads(root, panel, topic_cols, out_dir, target_col))
     metrics.update(_robustness_summary(panel, topic_cols, out_dir, target_col))
     try:
         from sklearn.linear_model import ElasticNetCV
@@ -2947,7 +3236,7 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
 
 def full(run_id: str) -> dict[str, Any]:
     settings = load_settings()
-    dirs = ensure_project_dirs(settings.root)
+    ensure_project_dirs(settings.root)
     rdir = run_dir(run_id, settings.root)
     logger = setup_logging(rdir / "full.log")
     logger.info("full_start version=%s run_id=%s", __version__, run_id)

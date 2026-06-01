@@ -5,9 +5,11 @@ Planned robustness checks:
 - Alternative topic taxonomies.
 - 10-K only versus 10-K plus 10-Q updates.
 - Size and liquidity subsamples.
+- Size and book-to-market heterogeneity spread tables.
 - Industry-neutral specifications.
 - Crisis-window exclusions.
-- Future-filing placebo tests.
+- Active, lagged, and future-exposure timing placebo tests.
+- Macro-conditioned topic spreads around mapped official release shocks.
 - Shuffled-topic placebo tests.
 - Alternative factor benchmarks.
 - Daily event-window thresholds and post-event horizons.

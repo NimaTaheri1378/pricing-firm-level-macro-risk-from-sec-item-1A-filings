@@ -6,7 +6,6 @@ import re
 import time
 import zipfile
 from pathlib import Path
-from typing import Any
 
 import pandas as pd
 import requests

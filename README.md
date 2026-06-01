@@ -49,8 +49,10 @@ histories. SEC archive pulls are rate-limited and resumable by filing year.
 
 The econometric stage produces Fama-MacBeth-style monthly coefficients, rank-IC
 diagnostics, exposure decile spreads, event-month response tables, sparse daily
-event-window response tables around large official macro shocks, robustness
-slices, a CPU ElasticNet baseline, an optional LightGBM challenger, and a CUDA
+event-window response tables around large official macro shocks, timing-placebo
+checks, size/book-to-market heterogeneity spreads, macro-conditioned spread
+diagnostics, robustness slices, a CPU ElasticNet baseline, an optional LightGBM
+challenger, and a CUDA
 PyTorch MLP when GPUs are visible. On a two-GPU Amarel allocation the PyTorch
 model uses `DataParallel` and records the CUDA device count in the ignored
 results manifest.
