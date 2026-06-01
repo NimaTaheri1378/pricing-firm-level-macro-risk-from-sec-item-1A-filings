@@ -52,16 +52,19 @@ diagnostics, exposure decile spreads, event-month response tables, sparse daily
 event-window response tables around large official macro shocks, timing-placebo
 checks, size/book-to-market heterogeneity spreads, macro-conditioned spread
 diagnostics, robustness slices, a CPU ElasticNet baseline, an optional LightGBM
-challenger, and a CUDA
-PyTorch MLP when GPUs are visible. On a two-GPU Amarel allocation the PyTorch
-model uses `DataParallel` and records the CUDA device count in the ignored
-results manifest.
+challenger, and a CUDA PyTorch MLP when GPUs are visible. On a two-GPU Amarel
+allocation the PyTorch model uses `DataParallel` and records the CUDA device
+count in the ignored results manifest.
 
 The scripted figure pack includes sample coverage, aggregate topic exposure,
 topic-year and industry-topic heatmaps, filing-embedding PCA, rolling rank IC,
 long-short return paths, topic co-occurrence, daily event response, latent topic
 factor diagnostics, LightGBM feature importance when available, and a
 data-to-signal pipeline diagram.
+
+The verified full Amarel run completed the 2006-2025 pipeline with public-safe
+documentation figures copied into `docs/figures/`. Private WRDS/vendor pulls,
+run logs, manifests, and model artifacts remain ignored.
 
 The monthly panel also carries filing-driven exposure changes, lagged Compustat
 controls such as book-to-market, profitability, investment, and leverage using a

@@ -9,3 +9,4 @@ nav:
   - Completion: completion.md
   - Results: results.md
   - Robustness: robustness.md
+  - Release Audit: release_audit.md

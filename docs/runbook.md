@@ -12,6 +12,12 @@ cd "/scratch/nt612/Github/Pricing Firm-Level Macro Risk from SEC Item 1A Filings
 srun --jobid=5752767 --overlap --pty bash -i
 ```
 
+Keep login-node activity lightweight. Use the login node only for `ssh`, `sftp`,
+`squeue`, and launching or attaching to `srun` work. Python, pandas, pytest,
+public-audit scans, manifest parsing, model fitting, figure rendering, and any
+other CPU- or memory-heavy command should run inside the allocation through
+`srun --jobid=5752767 --overlap`.
+
 Smoke check:
 
 ```bash
@@ -33,6 +39,13 @@ squeue -j 5752767
 tail -n 80 logs/runs/<run_id>/full.log
 cat manifests/sec/submissions_metadata.progress.json
 find manifests -type f | sort
+```
+
+If deeper inspection is needed, attach to the allocation first and run the probe
+from the compute node:
+
+```bash
+srun --jobid=5752767 --overlap bash -lc 'python -m sec_risk_pricing.cli audit-public'
 ```
 
 For the SEC archive stage, final yearly manifests are authoritative. Stale

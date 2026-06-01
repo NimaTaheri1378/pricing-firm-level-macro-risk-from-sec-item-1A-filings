@@ -11,6 +11,7 @@ __pycache__/
 .ruff_cache/
 .mypy_cache/
 .ipynb_checkpoints/
+uv.lock
 
 # Local environments and caches
 .conda/

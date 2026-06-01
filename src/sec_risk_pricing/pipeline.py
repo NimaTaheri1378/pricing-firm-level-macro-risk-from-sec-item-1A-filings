@@ -77,7 +77,10 @@ TOPIC_NAMES = {
 
 
 def _pretty_label(value: Any) -> str:
-    text = str(value).replace("_", " ").strip()
+    raw = str(value).strip()
+    if raw.startswith("d_") and len(raw) > 2:
+        return f"Delta {_pretty_label(raw[2:])}"
+    text = raw.replace("_", " ")
     replacements = {
         "fx": "FX",
         "sic": "SIC",
@@ -3099,18 +3102,20 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
         from lightgbm import LGBMRegressor
         from sklearn.metrics import r2_score
 
-        lgb_frame = (
-            panel[["date", target_col, *xcols]]
-            .replace([np.inf, -np.inf], np.nan)
-            .dropna()
-            .sort_values("date")
-        )
+        lgb_frame = panel[["date", target_col, *xcols]].copy()
+        for col in [target_col, *xcols]:
+            lgb_frame[col] = pd.to_numeric(lgb_frame[col], errors="coerce")
+        lgb_frame = lgb_frame.replace([np.inf, -np.inf], np.nan).dropna().sort_values("date")
         if len(lgb_frame) > 500:
             if len(lgb_frame) > 750_000:
                 lgb_frame = lgb_frame.sample(750_000, random_state=1378).sort_values("date")
             split = int(len(lgb_frame) * 0.8)
             train = lgb_frame.iloc[:split]
             test = lgb_frame.iloc[split:]
+            x_train = train[xcols].to_numpy(np.float32)
+            y_train = train[target_col].to_numpy(np.float32)
+            x_test = test[xcols].to_numpy(np.float32)
+            y_test = test[target_col].to_numpy(np.float32)
             lgbm = LGBMRegressor(
                 objective="regression",
                 n_estimators=300,
@@ -3122,9 +3127,9 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
                 n_jobs=4,
                 verbosity=-1,
             )
-            lgbm.fit(train[xcols], train[target_col])
-            pred = lgbm.predict(test[xcols])
-            metrics["lightgbm_oos_r2"] = float(r2_score(test[target_col], pred))
+            lgbm.fit(x_train, y_train, feature_name=xcols)
+            pred = lgbm.predict(x_test)
+            metrics["lightgbm_oos_r2"] = float(r2_score(y_test, pred))
             metrics["lightgbm_rows"] = int(len(lgb_frame))
             importance = pd.DataFrame(
                 {"feature": xcols, "importance": lgbm.feature_importances_.astype(float)}
@@ -3133,6 +3138,7 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
             metrics.update(_lightgbm_importance_figure(importance, fig_dir, public_fig_dir))
     except Exception as exc:
         metrics["lightgbm_error"] = type(exc).__name__
+        metrics["lightgbm_error_message"] = str(exc)[:240]
 
     try:
         import torch
