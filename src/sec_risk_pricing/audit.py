@@ -7,6 +7,8 @@ from pathlib import Path
 HIGH_RISK_PATTERNS = [
     re.compile(r"(?i)(api[_-]?key|registrationkey|userid)\s*[:=]\s*['\"]?[A-Za-z0-9_-]{20,}"),
     re.compile(r"[A-F0-9]{8}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{4}-[A-F0-9]{12}", re.I),
+    re.compile(r"(?<![A-Za-z0-9])[A-Fa-f0-9]{32}(?![A-Za-z0-9])"),
+    re.compile(r"(?<![A-Za-z0-9])[A-Za-z0-9]{40,}(?![A-Za-z0-9])"),
 ]
 
 

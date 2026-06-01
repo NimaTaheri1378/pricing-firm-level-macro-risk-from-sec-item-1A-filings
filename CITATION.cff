@@ -1,10 +1,10 @@
 cff-version: 1.2.0
 message: "If you use this repository, please cite it as below."
-title: "SEC Item 1A Macro Risk Pricing"
+title: "Pricing Firm-Level Macro Risk from SEC Item 1A Filings"
 authors:
   - family-names: "Taheri"
     given-names: "Nima"
-date-released: "2026-05-30"
+date-released: "2026-06-01"
 version: "0.1.0"
-repository-code: "https://github.com/nimataheri/sec-risk-pricing"
+repository-code: "https://github.com/NimaTaheri1378/Pricing-Firm-Level-Macro-Risk-from-SEC-Item-1A-Filings"
 license: "MIT"

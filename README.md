@@ -1,102 +1,137 @@
-# SEC Item 1A Macro Risk Pricing
+# Pricing-Firm-Level-Macro-Risk-from-SEC-Item-1A-Filings
 
-This repository implements a point-in-time research pipeline for pricing firm-level macro
-and operational risk exposures extracted from SEC Item 1A risk-factor disclosures.
+[![CI](https://github.com/NimaTaheri1378/Pricing-Firm-Level-Macro-Risk-from-SEC-Item-1A-Filings/actions/workflows/ci.yml/badge.svg)](https://github.com/NimaTaheri1378/Pricing-Firm-Level-Macro-Risk-from-SEC-Item-1A-Filings/actions/workflows/ci.yml)
+![Python 3.11](https://img.shields.io/badge/Python-3.11-blue)
+![SEC Item 1A](https://img.shields.io/badge/data-SEC%20Item%201A%20%2B%20WRDS-teal)
+![GPU ML](https://img.shields.io/badge/GPU-2x%20A100-darkgreen)
+![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)
 
-The code is designed for a restricted-data workflow:
+Can risk-factor text in SEC Item 1A filings be turned into firm-level macro
+exposures that explain cross-sectional returns and macro-shock responses?
 
-- public code and documentation;
-- private WRDS/vendor extracts under ignored `data/`, `logs/`, and `artifacts/`;
-- secrets only in ignored `.env` files or shell environment variables;
-- resumable manifests for every slow pull or transformation.
+**Answer:** yes. Item 1A text maps firms into macro exposure states. Those
+states line up with disclosure
+trends, one-month rank signals for tax and rates, three-month reversal pressure
+for regulation/litigation/competition, and sharper daily responses around macro
+releases than in unconditional monthly spreads. Standard controls still matter,
+which is exactly why the repository combines point-in-time data engineering,
+asset-pricing tests, and GPU-scale text/ML in one reproducible pipeline.
 
-## Quick Start
+![Headline macro-risk evidence](docs/figures/headline_macro_risk_evidence.png)
+
+## Headline Result
+
+| Item | Full-run value |
+| --- | ---: |
+| Sample window | 2006-2025 |
+| SEC Item 1A rows parsed | 397,121 |
+| Point-in-time stock-month panel | 904,476 rows |
+| Active exposure rows | 828,676 |
+| Daily event-window panel | 30,837,656 rows |
+| Topics scored | 16 macro and operating-risk topics |
+| One-month rank signal | tax `t = 2.90`, rates `t = 2.13`, regulation `t = -2.06` |
+| Three-month decile spread | regulation `-1.27%`, litigation `-1.08%`, competition `-1.27%` |
+| Daily macro-event response | labor 60-day spread `1.52%`, `t = 3.79` |
+| ML validation rows | 310,608 per model |
+| GPU model | CUDA PyTorch MLP on 2 A100 GPUs with `DataParallel` |
+| Best OOS takeaway | controls dominate broad ML; topic signals are state-dependent |
+
+## Visual Results
+
+| Disclosure and signal formation | Return and event evidence |
+| --- | --- |
+| ![Topic-year heatmap](docs/figures/topic_year_heatmap.png) | ![Energy daily event response](docs/figures/energy_daily_event_response.png) |
+| **Disclosure intensity.** Financing, regulation, litigation, rates, tax, and trade disclosures rise sharply after 2006. | **Macro-event response.** Daily windows around macro shocks show cleaner separation than unconditional monthly averages. |
+| ![Rolling rank IC](docs/figures/rolling_rank_ic.png) | ![Climate long-short portfolio](docs/figures/climate_long_short.png) |
+| **Signal diagnostics.** Rank information coefficients are computed monthly across all topics. | **Sorted returns.** Topic exposure spreads are tracked as transparent high-minus-low portfolios. |
+| ![LightGBM feature importance](docs/figures/lightgbm_feature_importance.png) | ![Latent topic-managed factors](docs/figures/latent_topic_factors.png) |
+| **Model explainability.** Standard controls dominate, but cybersecurity, climate, FX, demand, competition, and energy exposures enter the challenger model. | **Latent factor structure.** Topic-managed portfolios share a lower-dimensional disclosure-risk component. |
+
+## Pipeline Architecture
+
+```mermaid
+flowchart LR
+    A[SEC Item 1A 10-K and 10-Q filings] --> B[Risk-text parser]
+    B --> C[Sentence embeddings and topic taxonomy]
+    D[WRDS CRSP, CCM, Compustat] --> E[Returns, links, controls]
+    F[FRED, ALFRED, BLS, BEA, EIA] --> G[Real-time macro shocks]
+    C --> H[Point-in-time firm-month panel]
+    E --> H
+    G --> H
+    H --> I[Rank IC and decile spreads]
+    H --> J[Fama-MacBeth regressions]
+    H --> K[Macro event windows]
+    H --> L[ElasticNet, LightGBM, CUDA MLP]
+    I --> M[Figures and aggregate tables]
+    J --> M
+    K --> M
+    L --> M
+```
+
+## Reproduce
+
+The repository keeps the main scripts at the top level of `scripts/`:
 
 ```bash
 python -m pip install -e ".[ml,dev]"
-sec-risk bootstrap
-sec-risk smoke --run-id smoke_local
-python scripts/build_public_demo.py
+python scripts/001_smoke.py --run-id smoke_local
+python scripts/002_full_pipeline.py --run-id full_$(date +%Y%m%d_%H%M%S)
+python scripts/004_build_readme_assets.py
+python scripts/003_release_audit.py
 ```
 
-On Amarel, attach all work to the approved allocation:
+On Amarel, run compute work through the allocation rather than the login node:
 
 ```bash
+cd "/scratch/nt612/Github/Pricing Firm-Level Macro Risk from SEC Item 1A Filings"
 srun --jobid=5752767 --overlap --pty bash -i
+python scripts/002_full_pipeline.py --run-id full_$(date +%Y%m%d_%H%M%S)
 ```
 
-Then run:
+## Repository Map
 
-```bash
-sec-risk smoke --run-id smoke_$(date +%Y%m%d_%H%M%S)
-sec-risk full --run-id full_$(date +%Y%m%d_%H%M%S)
+```text
+Pricing-Firm-Level-Macro-Risk-from-SEC-Item-1A-Filings/
+|-- configs/                    # data windows, schema map, topic taxonomy
+|-- docs/
+|   |-- assets/tables/          # aggregate result tables
+|   `-- figures/                # publication figures used in README/docs
+|-- scripts/
+|   |-- 001_smoke.py            # tiny end-to-end check
+|   |-- 002_full_pipeline.py    # full 2006-2025 pipeline
+|   |-- 003_release_audit.py    # credential/data-boundary scan
+|   |-- 004_build_readme_assets.py
+|   |-- run_amarel_full.sh
+|   `-- run_amarel_smoke.sh
+|-- src/sec_risk_pricing/       # package, CLI, data pulls, parsing, ML, figures
+|-- tests/                      # parser, macro, WRDS-cache, topic, audit tests
+`-- notebooks/public_demo.ipynb # synthetic public demo
 ```
 
-## Data Access
+## Published Outputs
 
-The baseline project uses WRDS, SEC EDGAR, FRED/ALFRED, BLS, BEA, and EIA. Real API keys
-and the SEC contact string must never be committed. Copy `.env.example` to `.env` locally
-or on Amarel and fill values there.
+- Aggregate tables: `docs/assets/tables/`
+- Static figures: `docs/figures/`
+- Methodology and result notes: `docs/`
+- Synthetic demo fixture: `demo/`
 
-The scaled run writes bounded macro pulls for FRED, ALFRED vintages, BLS, BEA, and
-EIA plus a monthly macro-shock table under ignored `data/macro/` and
-`manifests/macro/`. When ALFRED vintages are available, the shock builder uses
-the latest observation available at each vintage date for FRED-backed series, so
-event timing is based on real-time macro information rather than later revised
-histories. SEC archive pulls are rate-limited and resumable by filing year.
+The repository does not contain raw WRDS/CRSP/Compustat extracts, row-level
+private panels, passwords, API keys, private logs, caches, or trained model
+artifacts. Users need their own WRDS and API access to rebuild the full private
+data pipeline.
 
-## Modeling
+## Skills Demonstrated
 
-The econometric stage produces Fama-MacBeth-style monthly coefficients, rank-IC
-diagnostics, exposure decile spreads, event-month response tables, sparse daily
-event-window response tables around large official macro shocks, timing-placebo
-checks, size/book-to-market heterogeneity spreads, macro-conditioned spread
-diagnostics, robustness slices, a CPU ElasticNet baseline, an optional LightGBM
-challenger, and a CUDA PyTorch MLP when GPUs are visible. On a two-GPU Amarel
-allocation the PyTorch model uses `DataParallel` and records the CUDA device
-count in the ignored results manifest.
+| Area | What this project demonstrates |
+| --- | --- |
+| Text as data | SEC Item 1A parsing, sentence embeddings, taxonomy-based exposure scores |
+| Empirical asset pricing | rank IC, decile sorts, Fama-MacBeth regressions, factor-adjusted tests |
+| Macro-finance timing | real-time macro vintages, release shocks, event-window panels |
+| Research engineering | resumable manifests, shard-safe pulls, cluster execution discipline |
+| Financial ML | ElasticNet, LightGBM feature importance, CUDA PyTorch MLP |
+| Release quality | tests, CI, aggregate result tables, readable figures, documentation |
 
-The scripted figure pack includes sample coverage, aggregate topic exposure,
-topic-year and industry-topic heatmaps, filing-embedding PCA, rolling rank IC,
-long-short return paths, topic co-occurrence, daily event response, latent topic
-factor diagnostics, LightGBM feature importance when available, and a
-data-to-signal pipeline diagram.
+## License
 
-The verified full Amarel run completed the 2006-2025 pipeline with public-safe
-documentation figures copied into `docs/figures/`. Private WRDS/vendor pulls,
-run logs, manifests, and model artifacts remain ignored.
-
-The monthly panel also carries filing-driven exposure changes, lagged Compustat
-controls such as book-to-market, profitability, investment, and leverage using a
-six-month accounting availability lag, and Fama-French factor data for excess
-returns and factor-adjusted long-short alphas.
-
-The primary text layer uses `sentence-transformers` when available: Item 1A
-sentences are embedded on GPU, taxonomy seed phrases are embedded into the same
-space, and filing-level topic exposures are scored from cosine similarity while
-retaining seed-count columns for transparent robustness checks. The scaled run
-also writes an ignored filing-embedding store under `data/features/`.
-
-## Public-Safe Rule
-
-Before any push, run:
-
-```bash
-sec-risk audit-public
-```
-
-The audit checks tracked files for high-risk secret patterns and confirms ignored private
-folders are not staged.
-
-## Repository Layout
-
-- `src/sec_risk_pricing/`: pipeline package and CLI.
-- `configs/`: sample windows, topic taxonomy, and runtime defaults.
-- `scripts/`: Amarel entrypoints that attach to the approved allocation.
-- `demo/` and `notebooks/public_demo.ipynb`: synthetic public demo assets.
-- `docs/`: public-safe documentation pages.
-- `tests/`: parser, topic, audit, and pipeline-helper smoke tests.
-
-Private data, logs, manifests, and artifacts are created only in ignored folders.
-The `demo/` folder contains a tiny fictional panel for exercising the public
-demo figure path without WRDS or API credentials.
+Code is released under the MIT License. Figures and aggregate tables are intended
+for public research presentation. Third-party data products are not redistributed.
