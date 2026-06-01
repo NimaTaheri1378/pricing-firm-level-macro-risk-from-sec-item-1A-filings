@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import subprocess
+import textwrap
 import threading
 import time
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
@@ -73,6 +74,32 @@ TOPIC_NAMES = {
     "tax",
     "trade",
 }
+
+
+def _pretty_label(value: Any) -> str:
+    text = str(value).replace("_", " ").strip()
+    replacements = {
+        "fx": "FX",
+        "sic": "SIC",
+        "crsp": "CRSP",
+        "wrds": "WRDS",
+        "sec": "SEC",
+        "gpu": "GPU",
+        "ml": "ML",
+    }
+    words = [replacements.get(word.lower(), word.title()) for word in text.split()]
+    return " ".join(words)
+
+
+def _wrapped_label(value: Any, width: int = 14) -> str:
+    label = _pretty_label(value)
+    return "\n".join(textwrap.wrap(label, width=width, break_long_words=False)) or label
+
+
+def _save_png_copies(fig: Any, destinations: list[Path]) -> None:
+    for dest in destinations:
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        fig.savefig(dest, dpi=180, bbox_inches="tight", facecolor="white")
 
 
 def bootstrap() -> None:
@@ -1358,15 +1385,13 @@ def _decile_spread_table(
     lead_path = spreads[spreads["topic"] == lead].copy()
     if not lead_path.empty:
         lead_path["cum"] = (1 + lead_path["high_minus_low"].fillna(0)).cumprod() - 1
-        fig, ax = plt.subplots(figsize=(10, 5))
+        fig, ax = plt.subplots(figsize=(10, 5), constrained_layout=True)
         ax.plot(lead_path["date"], lead_path["cum"], color="#8f3f2f")
-        ax.set_title(f"{lead.title()} Exposure Decile Spread")
+        ax.set_title(f"{_pretty_label(lead)} Exposure Decile Spread")
         ax.set_ylabel("Cumulative return")
         ax.grid(alpha=0.25)
-        fig.tight_layout()
         fig_name = f"{lead}_{stem}decile_spread.png"
-        for dest in [fig_dir / fig_name, public_fig_dir / fig_name]:
-            fig.savefig(dest, dpi=180)
+        _save_png_copies(fig, [fig_dir / fig_name, public_fig_dir / fig_name])
         plt.close(fig)
     return {
         "decile_spread_rows": int(len(spreads)),
@@ -2017,17 +2042,15 @@ def _topic_managed_factor_discovery(
     score_frame.insert(0, "date", x.index)
     score_frame.to_csv(out_dir / "topic_factor_pca_scores.csv", index=False)
 
-    fig, ax = plt.subplots(figsize=(10, 5))
+    fig, ax = plt.subplots(figsize=(10.5, 5.4), constrained_layout=True)
     for col in score_frame.columns[1:]:
         scaled = score_frame[col] / score_frame[col].std() if score_frame[col].std() else score_frame[col]
-        ax.plot(score_frame["date"], scaled.cumsum(), label=col)
+        ax.plot(score_frame["date"], scaled.cumsum(), label=_pretty_label(col))
     ax.set_title("Latent Topic-Managed Factors")
     ax.set_ylabel("Cumulative standardized score")
     ax.grid(alpha=0.25)
-    ax.legend(fontsize=8)
-    fig.tight_layout()
-    for dest in [fig_dir / "latent_topic_factors.png", public_fig_dir / "latent_topic_factors.png"]:
-        fig.savefig(dest, dpi=180)
+    ax.legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, 1.12), ncol=3, frameon=False)
+    _save_png_copies(fig, [fig_dir / "latent_topic_factors.png", public_fig_dir / "latent_topic_factors.png"])
     plt.close(fig)
 
     return {
@@ -2114,16 +2137,17 @@ def _daily_event_study_tables(
     lead = str(summary.sort_values("events", ascending=False).iloc[0]["topic"])
     lead_summary = summary[summary["topic"] == lead].sort_values("horizon_days")
     if not lead_summary.empty:
-        fig, ax = plt.subplots(figsize=(8, 5))
+        fig, ax = plt.subplots(figsize=(8.5, 5), constrained_layout=True)
         ax.plot(lead_summary["horizon_days"], lead_summary["mean"], marker="o", color="#2f6f6d")
         ax.axhline(0, color="#333333", linewidth=0.8)
-        ax.set_title(f"{lead.title()} Daily Event Response")
+        ax.set_title(f"{_pretty_label(lead)} Daily Event Response")
         ax.set_xlabel("Days after event")
         ax.set_ylabel("High-minus-low return")
         ax.grid(alpha=0.25)
-        fig.tight_layout()
-        for dest in [fig_dir / f"{lead}_daily_event_response.png", public_fig_dir / f"{lead}_daily_event_response.png"]:
-            fig.savefig(dest, dpi=180)
+        _save_png_copies(
+            fig,
+            [fig_dir / f"{lead}_daily_event_response.png", public_fig_dir / f"{lead}_daily_event_response.png"],
+        )
         plt.close(fig)
     return {
         "daily_event_panel_rows": int(len(panel)),
@@ -2221,17 +2245,15 @@ def _embedding_pca_figure(
     out_dir.mkdir(parents=True, exist_ok=True)
     out.to_csv(out_dir / "filing_embedding_pca_sample.csv", index=False)
 
-    fig, ax = plt.subplots(figsize=(9, 6))
+    fig, ax = plt.subplots(figsize=(9.5, 6.2), constrained_layout=True)
     colors = out["filing_year"].fillna(out["filing_year"].median()).to_numpy()
     scatter = ax.scatter(out["pc1"], out["pc2"], c=colors, s=8, alpha=0.45, cmap="viridis")
     ax.set_title("Item 1A Filing Embedding PCA Sample")
     ax.set_xlabel("PC1")
     ax.set_ylabel("PC2")
     ax.grid(alpha=0.2)
-    fig.colorbar(scatter, ax=ax, label="Filing year")
-    fig.tight_layout()
-    for dest in [fig_dir / "filing_embedding_pca.png", public_fig_dir / "filing_embedding_pca.png"]:
-        fig.savefig(dest, dpi=180)
+    fig.colorbar(scatter, ax=ax, label="Filing year", shrink=0.86)
+    _save_png_copies(fig, [fig_dir / "filing_embedding_pca.png", public_fig_dir / "filing_embedding_pca.png"])
     plt.close(fig)
     total_variance = float(np.sum(singular_values**2))
     explained = (
@@ -2260,19 +2282,20 @@ def _topic_year_heatmap(
     topic_order = heat.mean().sort_values(ascending=False).index[: min(12, len(topic_cols))]
     heat = heat[topic_order].T
     cmap = LinearSegmentedColormap.from_list("sec_topic_heat", ["#eef2f1", "#76a5a8", "#233b56"])
-    fig, ax = plt.subplots(figsize=(12, max(4.5, 0.35 * len(heat))))
+    fig, ax = plt.subplots(
+        figsize=(max(12.5, 0.55 * len(heat.columns) + 3.5), max(5.0, 0.48 * len(heat.index) + 1.2)),
+        constrained_layout=True,
+    )
     image = ax.imshow(heat.to_numpy(), aspect="auto", cmap=cmap)
     ax.set_title("Average Active Topic Exposure by Filing Year")
     ax.set_xlabel("Year")
     ax.set_ylabel("Topic")
     ax.set_xticks(range(len(heat.columns)))
-    ax.set_xticklabels([str(int(year)) for year in heat.columns], rotation=45, ha="right")
+    ax.set_xticklabels([str(int(year)) for year in heat.columns], rotation=45, ha="right", fontsize=8)
     ax.set_yticks(range(len(heat.index)))
-    ax.set_yticklabels([str(topic) for topic in heat.index])
-    fig.colorbar(image, ax=ax, label="Mean exposure")
-    fig.tight_layout()
-    for dest in [fig_dir / "topic_year_heatmap.png", public_fig_dir / "topic_year_heatmap.png"]:
-        fig.savefig(dest, dpi=180)
+    ax.set_yticklabels([_wrapped_label(topic, width=16) for topic in heat.index], fontsize=8)
+    fig.colorbar(image, ax=ax, label="Mean exposure", shrink=0.88)
+    _save_png_copies(fig, [fig_dir / "topic_year_heatmap.png", public_fig_dir / "topic_year_heatmap.png"])
     plt.close(fig)
     return {
         "topic_year_heatmap_topics": int(len(heat.index)),
@@ -2312,7 +2335,7 @@ def _sample_coverage_figure(
     )
     out_dir.mkdir(parents=True, exist_ok=True)
     summary.to_csv(out_dir / "sample_coverage_by_year.csv", index=False)
-    fig, ax1 = plt.subplots(figsize=(11, 5.5))
+    fig, ax1 = plt.subplots(figsize=(11.5, 5.8), constrained_layout=True)
     ax1.bar(
         summary["year"].astype(int).astype(str),
         summary["active_exposure_rows"],
@@ -2337,10 +2360,15 @@ def _sample_coverage_figure(
     ax1.grid(axis="y", alpha=0.25)
     handles1, labels1 = ax1.get_legend_handles_labels()
     handles2, labels2 = ax2.get_legend_handles_labels()
-    ax1.legend(handles1 + handles2, labels1 + labels2, loc="upper left")
-    fig.tight_layout()
-    for dest in [fig_dir / "sample_coverage_by_year.png", public_fig_dir / "sample_coverage_by_year.png"]:
-        fig.savefig(dest, dpi=180)
+    ax1.legend(
+        handles1 + handles2,
+        labels1 + labels2,
+        loc="upper center",
+        bbox_to_anchor=(0.5, 1.12),
+        ncol=2,
+        frameon=False,
+    )
+    _save_png_copies(fig, [fig_dir / "sample_coverage_by_year.png", public_fig_dir / "sample_coverage_by_year.png"])
     plt.close(fig)
     return {
         "sample_coverage_years": int(len(summary)),
@@ -2397,19 +2425,20 @@ def _industry_topic_heatmap(
     if heat.empty:
         return {"industry_topic_rows": int(len(summary)), "industry_topic_fig_rows": 0}
     cmap = LinearSegmentedColormap.from_list("industry_topic_heat", ["#f2f0ea", "#80a896", "#283f5f"])
-    fig, ax = plt.subplots(figsize=(11, max(4.5, 0.38 * len(heat))))
+    fig, ax = plt.subplots(
+        figsize=(max(12.5, 0.72 * len(heat.columns) + 4.0), max(5.2, 0.48 * len(heat.index) + 1.2)),
+        constrained_layout=True,
+    )
     image = ax.imshow(heat.to_numpy(), aspect="auto", cmap=cmap)
     ax.set_title("Mean Topic Exposure by Two-Digit SIC Industry")
     ax.set_xlabel("Topic")
     ax.set_ylabel("Two-digit SIC")
     ax.set_xticks(range(len(heat.columns)))
-    ax.set_xticklabels([str(topic) for topic in heat.columns], rotation=45, ha="right")
+    ax.set_xticklabels([_wrapped_label(topic, width=12) for topic in heat.columns], rotation=35, ha="right", fontsize=8)
     ax.set_yticks(range(len(heat.index)))
-    ax.set_yticklabels([str(industry) for industry in heat.index])
-    fig.colorbar(image, ax=ax, label="Mean exposure")
-    fig.tight_layout()
-    for dest in [fig_dir / "industry_topic_heatmap.png", public_fig_dir / "industry_topic_heatmap.png"]:
-        fig.savefig(dest, dpi=180)
+    ax.set_yticklabels([str(industry) for industry in heat.index], fontsize=8)
+    fig.colorbar(image, ax=ax, label="Mean exposure", shrink=0.88)
+    _save_png_copies(fig, [fig_dir / "industry_topic_heatmap.png", public_fig_dir / "industry_topic_heatmap.png"])
     plt.close(fig)
     return {
         "industry_topic_rows": int(len(summary)),
@@ -2443,7 +2472,7 @@ def _rolling_rank_ic_figure(
         return {"rolling_rank_ic_months": 0}
     table["rolling_12m_mean_rank_ic"] = table["mean_rank_ic"].rolling(12, min_periods=6).mean()
     table.to_csv(out_dir / "rolling_rank_ic_mean.csv", index=False)
-    fig, ax = plt.subplots(figsize=(10, 5))
+    fig, ax = plt.subplots(figsize=(10.5, 5.2), constrained_layout=True)
     ax.axhline(0, color="#404040", linewidth=0.8, alpha=0.6)
     ax.plot(table["date"], table["mean_rank_ic"], color="#9a9a9a", linewidth=0.8, alpha=0.55, label="Monthly mean")
     ax.plot(
@@ -2456,10 +2485,8 @@ def _rolling_rank_ic_figure(
     ax.set_title("Rolling Topic Rank Information Coefficient")
     ax.set_ylabel("Rank IC")
     ax.grid(alpha=0.25)
-    ax.legend()
-    fig.tight_layout()
-    for dest in [fig_dir / "rolling_rank_ic.png", public_fig_dir / "rolling_rank_ic.png"]:
-        fig.savefig(dest, dpi=180)
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, 1.12), ncol=2, frameon=False)
+    _save_png_copies(fig, [fig_dir / "rolling_rank_ic.png", public_fig_dir / "rolling_rank_ic.png"])
     plt.close(fig)
     return {"rolling_rank_ic_months": int(len(table))}
 
@@ -2475,7 +2502,7 @@ def _topic_cooccurrence_figure(
         return {"topic_cooccurrence_topics": 0}
     values = panel[topic_cols].replace([np.inf, -np.inf], np.nan)
     means = values.mean().sort_values(ascending=False)
-    selected = means.head(min(12, len(means))).index.tolist()
+    selected = means.head(min(10, len(means))).index.tolist()
     corr = values[selected].corr().fillna(0)
     corr.to_csv(out_dir / "topic_cooccurrence_correlations.csv")
     n = len(selected)
@@ -2488,7 +2515,7 @@ def _topic_cooccurrence_figure(
             if weight > 0:
                 edges.append((topic_a, topic_b, weight))
     edges = sorted(edges, key=lambda item: item[2], reverse=True)[: min(20, len(edges))]
-    fig, ax = plt.subplots(figsize=(8.5, 8.5))
+    fig, ax = plt.subplots(figsize=(9.5, 9.5), constrained_layout=True)
     ax.set_title("Topic Co-Occurrence Network")
     for topic_a, topic_b, weight in edges:
         x1, y1 = positions[topic_a]
@@ -2498,12 +2525,20 @@ def _topic_cooccurrence_figure(
     for topic, size in sizes.items():
         x, y = positions[topic]
         ax.scatter([x], [y], s=float(size), color="#2f6f73", edgecolor="white", linewidth=1.2, zorder=3)
-        ax.text(x * 1.18, y * 1.18, topic.replace("_", " "), ha="center", va="center", fontsize=9)
+        ax.text(
+            x * 1.32,
+            y * 1.32,
+            _wrapped_label(topic, width=12),
+            ha="center",
+            va="center",
+            fontsize=8.5,
+            bbox={"boxstyle": "round,pad=0.18", "facecolor": "white", "edgecolor": "none", "alpha": 0.82},
+        )
     ax.set_axis_off()
     ax.set_aspect("equal")
-    fig.tight_layout()
-    for dest in [fig_dir / "topic_cooccurrence_network.png", public_fig_dir / "topic_cooccurrence_network.png"]:
-        fig.savefig(dest, dpi=180)
+    ax.set_xlim(-1.55, 1.55)
+    ax.set_ylim(-1.55, 1.55)
+    _save_png_copies(fig, [fig_dir / "topic_cooccurrence_network.png", public_fig_dir / "topic_cooccurrence_network.png"])
     plt.close(fig)
     return {"topic_cooccurrence_topics": int(n), "topic_cooccurrence_edges": int(len(edges))}
 
@@ -2524,7 +2559,7 @@ def _data_to_signal_diagram(fig_dir: Path, public_fig_dir: Path) -> dict[str, An
         ((0.57, 0.75), (0.64, 0.58)),
         ((0.78, 0.56), (0.82, 0.56)),
     ]
-    fig, ax = plt.subplots(figsize=(11, 4.8))
+    fig, ax = plt.subplots(figsize=(11.5, 5.0), constrained_layout=True)
     ax.set_axis_off()
     for label, x, y in boxes:
         patch = FancyBboxPatch(
@@ -2552,9 +2587,7 @@ def _data_to_signal_diagram(fig_dir: Path, public_fig_dir: Path) -> dict[str, An
     ax.text(0.5, 0.96, "Disclosure-to-Signal Research Pipeline", ha="center", va="center", fontsize=14)
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1)
-    fig.tight_layout()
-    for dest in [fig_dir / "data_to_signal_pipeline.png", public_fig_dir / "data_to_signal_pipeline.png"]:
-        fig.savefig(dest, dpi=180)
+    _save_png_copies(fig, [fig_dir / "data_to_signal_pipeline.png", public_fig_dir / "data_to_signal_pipeline.png"])
     plt.close(fig)
     return {"data_to_signal_diagram": 1}
 
@@ -2567,14 +2600,13 @@ def _lightgbm_importance_figure(
     if importance.empty or not {"feature", "importance"}.issubset(importance.columns):
         return {"lightgbm_importance_features": 0}
     top = importance.sort_values("importance", ascending=False).head(20).sort_values("importance")
-    fig, ax = plt.subplots(figsize=(9, max(4.5, 0.28 * len(top))))
-    ax.barh(top["feature"], top["importance"], color="#385f71")
+    fig, ax = plt.subplots(figsize=(10.5, max(5.0, 0.38 * len(top) + 1.2)), constrained_layout=True)
+    ax.barh([_wrapped_label(feature, width=28) for feature in top["feature"]], top["importance"], color="#385f71")
     ax.set_title("LightGBM Predictive Feature Importance")
     ax.set_xlabel("Split importance")
     ax.grid(axis="x", alpha=0.25)
-    fig.tight_layout()
-    for dest in [fig_dir / "lightgbm_feature_importance.png", public_fig_dir / "lightgbm_feature_importance.png"]:
-        fig.savefig(dest, dpi=180)
+    ax.tick_params(axis="y", labelsize=8)
+    _save_png_copies(fig, [fig_dir / "lightgbm_feature_importance.png", public_fig_dir / "lightgbm_feature_importance.png"])
     plt.close(fig)
     return {"lightgbm_importance_features": int(len(top))}
 
@@ -2644,16 +2676,14 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
     public_fig_dir.mkdir(parents=True, exist_ok=True)
     agg = panel.groupby(panel["date"].dt.to_period("M"))[topic_cols].mean().reset_index()
     agg["date"] = agg["date"].dt.to_timestamp()
-    fig, ax = plt.subplots(figsize=(11, 6))
+    fig, ax = plt.subplots(figsize=(11.5, 6.2), constrained_layout=True)
     for col in topic_cols[:8]:
-        ax.plot(agg["date"], agg[col], label=col)
+        ax.plot(agg["date"], agg[col], label=_pretty_label(col))
     ax.set_title("Aggregate Item 1A Topic Exposures")
     ax.set_ylabel("Mean active exposure")
-    ax.legend(ncol=2, fontsize=8)
+    ax.legend(ncol=4, fontsize=8, loc="upper center", bbox_to_anchor=(0.5, 1.13), frameon=False)
     ax.grid(alpha=0.25)
-    fig.tight_layout()
-    for dest in [fig_dir / "aggregate_topic_exposures.png", public_fig_dir / "aggregate_topic_exposures.png"]:
-        fig.savefig(dest, dpi=180)
+    _save_png_copies(fig, [fig_dir / "aggregate_topic_exposures.png", public_fig_dir / "aggregate_topic_exposures.png"])
     plt.close(fig)
 
     ls_rows = []
@@ -2673,14 +2703,12 @@ def _econometrics_and_figures(root: Path) -> dict[str, Any]:
     if not ls.empty:
         ls["cum"] = (1 + ls["long_short"].fillna(0)).cumprod() - 1
         ls.to_csv(out_dir / f"{lead}_long_short_returns.csv", index=False)
-        fig, ax = plt.subplots(figsize=(10, 5))
+        fig, ax = plt.subplots(figsize=(10.5, 5.2), constrained_layout=True)
         ax.plot(ls["date"], ls["cum"], color="#8f3f2f")
-        ax.set_title(f"{lead.title()} Exposure Long-Short Smoke Portfolio")
+        ax.set_title(f"{_pretty_label(lead)} Exposure Long-Short Portfolio")
         ax.set_ylabel("Cumulative return")
         ax.grid(alpha=0.25)
-        fig.tight_layout()
-        for dest in [fig_dir / f"{lead}_long_short.png", public_fig_dir / f"{lead}_long_short.png"]:
-            fig.savefig(dest, dpi=180)
+        _save_png_copies(fig, [fig_dir / f"{lead}_long_short.png", public_fig_dir / f"{lead}_long_short.png"])
         plt.close(fig)
 
     metrics: dict[str, Any] = {
